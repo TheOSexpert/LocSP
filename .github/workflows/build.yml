@@ -1,0 +1,49 @@
+name: Build LocSP IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust iOS Target & XcodeGen
+        run: |
+          brew install xcodegen rustup-init
+          rustup-init -y --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-apple-ios
+          cargo install cbindgen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build App (Unsigned)
+        run: |
+          source "$HOME/.cargo/env"
+          xcodebuild clean archive \
+            -project LocSP.xcodeproj \
+            -scheme LocSP \
+            -configuration Release \
+            -archivePath build/LocSP.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/LocSP.xcarchive/Products/Applications/LocSP.app Payload/
+          zip -r LocSP-unsigned.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocSP-IPA
+          path: LocSP-unsigned.ipa
