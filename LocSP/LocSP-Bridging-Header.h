@@ -11,6 +11,7 @@ typedef struct IdeviceProviderHandle IdeviceProviderHandle;
 typedef struct CoreDeviceProxyHandle CoreDeviceProxyHandle;
 typedef struct AdapterHandle AdapterHandle;
 typedef struct RsdHandshakeHandle RsdHandshakeHandle;
+typedef struct RemoteServerHandle RemoteServerHandle;
 typedef struct LocationSimulationHandle LocationSimulationHandle;
 
 typedef struct {
@@ -35,7 +36,10 @@ void adapter_free(AdapterHandle *adapter);
 IdeviceFfiError *rsd_handshake_new(AdapterHandle *adapter, RsdHandshakeHandle **handshake);
 void rsd_handshake_free(RsdHandshakeHandle *handshake);
 
-IdeviceFfiError *location_simulation_connect_rsd(AdapterHandle *adapter, RsdHandshakeHandle *handshake, LocationSimulationHandle **client);
+IdeviceFfiError *remote_server_connect_rsd(AdapterHandle *adapter, RsdHandshakeHandle *handshake, RemoteServerHandle **client);
+void remote_server_free(RemoteServerHandle *client);
+
+IdeviceFfiError *location_simulation_new(RemoteServerHandle *server, LocationSimulationHandle **client);
 void location_simulation_free(LocationSimulationHandle *client);
 
 IdeviceFfiError *location_simulation_set(LocationSimulationHandle *client, double latitude, double longitude);
