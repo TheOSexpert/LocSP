@@ -196,7 +196,7 @@ class LocationManager: ObservableObject {
     }
 
     // MARK: - Interpolazione Geografica (Haversine)
-    private static func interpolateRoute(coordinates: [CLLocationCoordinate2D], stepMeters: Double) -> [CLLocationCoordinate2D] {
+    nonisolated private static func interpolateRoute(coordinates: [CLLocationCoordinate2D], stepMeters: Double) -> [CLLocationCoordinate2D] {
         var result: [CLLocationCoordinate2D] = []
         guard let first = coordinates.first else { return result }
         result.append(first)
@@ -225,7 +225,7 @@ class LocationManager: ObservableObject {
         case clear
     }
 
-    private static func executeSingleCommand(pairingPath: String, tunnelIP: String, action: GPSAction) throws {
+    nonisolated private static func executeSingleCommand(pairingPath: String, tunnelIP: String, action: GPSAction) throws {
         let session = try DVTLocationSession(pairingPath: pairingPath, tunnelIP: tunnelIP)
         defer { session.close() }
         
