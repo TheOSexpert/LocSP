@@ -15,9 +15,9 @@ jobs:
 
       - name: Install Rust iOS Target & XcodeGen
         run: |
-          brew install xcodegen rustup-init
-          rustup-init -y --default-toolchain stable
-          source "$HOME/.cargo/env"
+          brew install xcodegen
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+          rustup default stable
           rustup target add aarch64-apple-ios
           cargo install cbindgen
 
@@ -26,7 +26,7 @@ jobs:
 
       - name: Build App (Unsigned)
         run: |
-          source "$HOME/.cargo/env"
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
           xcodebuild clean archive \
             -project LocSP.xcodeproj \
             -scheme LocSP \
