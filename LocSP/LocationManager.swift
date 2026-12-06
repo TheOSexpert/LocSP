@@ -11,6 +11,7 @@ enum LocSPError: LocalizedError {
     case rsdHandshakeFailed
     case locationServiceFailed
     case commandFailed(String)
+    private var remoteServer: OpaquePointer?
 
     var errorDescription: String? {
         switch self {
@@ -245,6 +246,7 @@ private final class DVTLocationSession {
     private var proxyClient: OpaquePointer?
     private var adapterStream: OpaquePointer?
     private var rsdHandshake: OpaquePointer?
+    private var remoteServer: OpaquePointer?
     private var locClient: OpaquePointer?
 
     init(pairingPath: String, tunnelIP: String) throws {
@@ -283,7 +285,7 @@ private final class DVTLocationSession {
             throw LocSPError.rsdHandshakeFailed
         }
 
-       guard remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) == nil, let validServer = remoteServer else {
+        guard remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) == nil, let validServer = remoteServer else {
             close()
             throw LocSPError.locationServiceFailed
         }
@@ -314,6 +316,7 @@ private final class DVTLocationSession {
 
     func close() {
         if let locClient { location_simulation_free(locClient); self.locClient = nil }
+        if let remoteServer { remote_server_free(remoteServer); self.remoteServer = nil }
         if let rsdHandshake { rsd_handshake_free(rsdHandshake); self.rsdHandshake = nil }
         if let adapterStream { adapter_free(adapterStream); self.adapterStream = nil }
         if let proxyClient { core_device_proxy_free(proxyClient); self.proxyClient = nil }
