@@ -20,13 +20,15 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-ios
           cargo install cbindgen
-
+          
       - name: Build idevice C-FFI Static Library
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
+          export RUSTFLAGS="-C link-arg=-mios-version-min=17.0"
           git clone --depth 1 https://github.com/jkcoxson/idevice.git /tmp/idevice
           cd /tmp/idevice/ffi
-          cargo build --release --target aarch64-apple-ios
+          cargo rustc --release --target aarch64-apple-ios --lib -- --crate-type staticlib
           cbindgen --config cbindgen.toml --crate idevice-ffi --output idevice.h || cbindgen --crate idevice-ffi --output idevice.h
           mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"
           cp /tmp/idevice/target/aarch64-apple-ios/release/libidevice_ffi.a "$GITHUB_WORKSPACE/LocSP/Vendor/"
