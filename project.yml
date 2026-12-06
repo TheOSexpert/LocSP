@@ -5,40 +5,23 @@ options:
     iOS: "17.0"
 
 packages:
-  # Libreria open-source per comunicare con i servizi DVT / RemoteXPC di iOS
   IDeviceSwift:
     url: https://github.com/jkcoxson/idevice
     branch: master
 
 targets:
-  MyGPS:
+  LocSP:
     type: application
     platform: iOS
     sources: [LocSP]
     info:
       path: LocSP/Info.plist
-    entitlements:
-      path: LocSP/LocSP.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kred.locsp
+        PRODUCT_NAME: LocSP
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
     dependencies:
-      - target: TunnelExtension
       - package: IDeviceSwift
         product: IDeviceSwift
-
-  TunnelExtension:
-    type: app-extension
-    platform: iOS
-    sources: [TunnelExtension]
-    info:
-      path: TunnelExtension/Info.plist
-    entitlements:
-      path: TunnelExtension/TunnelExtension.entitlements
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.kred.locsp.tunnel
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
