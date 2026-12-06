@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import CoreLocation
-import IDeviceSwift
+
 
 enum LocSPError: LocalizedError {
     case missingPairingFile

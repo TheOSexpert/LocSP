@@ -4,16 +4,14 @@ options:
   deploymentTarget:
     iOS: "17.0"
 
-packages:
-  IDeviceSwift:
-    url: https://github.com/jkcoxson/idevice
-    branch: master
-
 targets:
   LocSP:
     type: application
     platform: iOS
-    sources: [LocSP]
+    sources:
+      - path: LocSP
+        excludes:
+          - "Vendor/**"
     info:
       path: LocSP/Info.plist
     settings:
@@ -22,6 +20,7 @@ targets:
         PRODUCT_NAME: LocSP
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
-    dependencies:
-      - package: IDeviceSwift
-        product: IDeviceSwift
+        SWIFT_OBJC_BRIDGING_HEADER: "LocSP/LocSP-Bridging-Header.h"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/LocSP/Vendor"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/LocSP/Vendor"
+        OTHER_LDFLAGS: "$(inherited) -lidevice_ffi -lc++ -framework Security -framework SystemConfiguration"

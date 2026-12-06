@@ -21,12 +21,22 @@ jobs:
           rustup target add aarch64-apple-ios
           cargo install cbindgen
 
+      - name: Build idevice C-FFI Static Library
+        run: |
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+          git clone --depth 1 https://github.com/jkcoxson/idevice.git /tmp/idevice
+          cd /tmp/idevice/ffi
+          cargo build --release --target aarch64-apple-ios
+          cbindgen --config cbindgen.toml --crate idevice-ffi --output idevice.h || cbindgen --crate idevice-ffi --output idevice.h
+          mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"
+          cp /tmp/idevice/target/aarch64-apple-ios/release/libidevice_ffi.a "$GITHUB_WORKSPACE/LocSP/Vendor/"
+          cp idevice.h "$GITHUB_WORKSPACE/LocSP/Vendor/"
+
       - name: Generate Xcode Project
         run: xcodegen generate
 
       - name: Build App (Unsigned)
         run: |
-          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
           xcodebuild clean archive \
             -project LocSP.xcodeproj \
             -scheme LocSP \
