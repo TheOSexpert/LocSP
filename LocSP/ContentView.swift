@@ -153,7 +153,7 @@ struct ContentView: View {
             if !searchResults.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(searchResults, id: \.self) { item in
+                        ForEach(Array(searchResults.enumerated()), id: \.offset) { _, item in
                             Button(action: { selectSearchResult(item) }) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name ?? "Luogo")

@@ -292,7 +292,7 @@ private final class DVTLocationSession {
     func setLocation(latitude: Double, longitude: Double) throws {
         guard let validLocClient = locClient else { throw LocSPError.locationServiceFailed }
         if let err = location_simulation_set(validLocClient, latitude, longitude) {
-            let msg = String(cString: err.pointee.message)
+            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore sconosciuto"
             idevice_error_free(err)
             throw LocSPError.commandFailed(msg)
         }
@@ -301,7 +301,7 @@ private final class DVTLocationSession {
     func clearLocation() throws {
         guard let validLocClient = locClient else { throw LocSPError.locationServiceFailed }
         if let err = location_simulation_clear(validLocClient) {
-            let msg = String(cString: err.pointee.message)
+            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore sconosciuto"
             idevice_error_free(err)
             throw LocSPError.commandFailed(msg)
         }
