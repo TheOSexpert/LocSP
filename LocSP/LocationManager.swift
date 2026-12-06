@@ -283,7 +283,12 @@ private final class DVTLocationSession {
             throw LocSPError.rsdHandshakeFailed
         }
 
-        guard location_simulation_connect_rsd(validAdapter, validRsd, &locClient) == nil, locClient != nil else {
+       guard remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) == nil, let validServer = remoteServer else {
+            close()
+            throw LocSPError.locationServiceFailed
+        }
+
+        guard location_simulation_new(validServer, &locClient) == nil, locClient != nil else {
             close()
             throw LocSPError.locationServiceFailed
         }
