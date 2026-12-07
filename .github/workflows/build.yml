@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-13
 
     steps:
       - name: Checkout repository
@@ -58,10 +58,12 @@ jobs:
           PY311="$(command -v python3.11 || echo /usr/local/bin/python3.11)"
           "$PY311" -m pip install --upgrade pip
 
+          # Wheel binari iOS arm64 (BeeWare / PyPI mobile)
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --extra-index-url https://pypi.anaconda.org/beeware/simple \
             --only-binary=:all: \
-            --platform ios_17_0_arm64_iphoneos \
+            --platform ios_13_0_arm64_iphoneos \
             --python-version 3.11 \
             --implementation cp \
             --abi cp311 \
@@ -70,7 +72,7 @@ jobs:
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --no-deps \
-            pymobiledevice3 construct asn1 cryptography pykdebugparser \
+            pymobiledevice3 construct asn1 pykdebugparser \
             qh3 aioquic pyimg4 remotezip developer_disk_image \
             bpylist2 srp packaging requests urllib3 certifi charset-normalizer idna \
             click coloredlogs humanfriendly tqdm hexdump opack2 wsproto h11
@@ -103,7 +105,6 @@ jobs:
             FW_SRC=$(find "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework" -type d -name "Python.framework" | grep -v "simulator" | head -n 1)
             cp -R "$FW_SRC" Payload/LocSP.app/Frameworks/
           fi
-          ls -la Payload/LocSP.app/Frameworks/
           zip -r LocSP-unsigned.ipa Payload
 
       - name: Upload IPA Artifact

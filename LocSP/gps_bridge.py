@@ -1,12 +1,7 @@
 import os
 import plistlib
-import socket
+import sys
 import traceback
-
-from pymobiledevice3.lockdown import create_using_tcp
-from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
-from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
-from pymobiledevice3.services.simulate_location import DtSimulateLocation
 
 _active_lockdown = None
 _active_dvt = None
@@ -35,6 +30,11 @@ def _ensure_connected(pairing_path: str):
     if _active_loc_sim is not None or _active_legacy_sim is not None:
         return
 
+    from pymobiledevice3.lockdown import create_using_tcp
+    from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
+    from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
+    from pymobiledevice3.services.simulate_location import DtSimulateLocation
+
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
 
@@ -44,7 +44,6 @@ def _ensure_connected(pairing_path: str):
             lockdown = create_using_tcp(hostname=ip, pair_record=pair_record)
             _active_lockdown = lockdown
 
-            # Tentativo 1: DVT LocationSimulation (iOS 17+)
             try:
                 dvt = DvtSecureSocketProxyService(lockdown=lockdown)
                 dvt.perform_handshake()
@@ -55,7 +54,6 @@ def _ensure_connected(pairing_path: str):
             except Exception as dvt_err:
                 last_err = f"{ip} DVT: {dvt_err}"
 
-            # Tentativo 2: DtSimulateLocation su lockdown
             try:
                 leg = DtSimulateLocation(lockdown=lockdown)
                 _active_legacy_sim = leg
@@ -82,7 +80,7 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
         return "ERR: Nessuna sessione attiva"
     except Exception as e:
         _close_all()
-        return f"ERR: {e}"
+        return f"ERR: {type(e).__name__}: {e}"
 
 
 def clear_location() -> str:
@@ -95,4 +93,4 @@ def clear_location() -> str:
         return "OK"
     except Exception as e:
         _close_all()
-        return f"ERR: {e}"
+        return f"ERR: {type(e).__name__}: {e}"

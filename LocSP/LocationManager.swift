@@ -6,15 +6,15 @@ import Python
 
 enum LocSPError: LocalizedError {
     case invalidPairingFile
-    case pythonInitFailed
+    case pythonInitFailed(String)
     case commandFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidPairingFile:
             return "File di pairing non valido o illeggibile."
-        case .pythonInitFailed:
-            return "Errore inizializzazione runtime Python."
+        case .pythonInitFailed(let detail):
+            return "Errore Python: \(detail)"
         case .commandFailed(let msg):
             return "Errore GPS: \(msg)"
         }
@@ -64,7 +64,7 @@ final class LocationManager: ObservableObject {
     func startSimulation(lat: Double, lon: Double) {
         guard hasPairingFile, !isBusy else { return }
         isBusy = true
-        statusMessage = "Connessione via pymobiledevice3..."
+        statusMessage = "Avvio engine Python..."
 
         Task {
             defer { self.isBusy = false }
@@ -205,7 +205,7 @@ final class LocationManager: ObservableObject {
     }
 }
 
-// MARK: - Bridge CPython Thread-Safe
+// MARK: - Bridge CPython con PyConfig (iOS / LiveContainer safe)
 final class PythonGPSBridge: @unchecked Sendable {
     static let shared = PythonGPSBridge()
     private let queue = DispatchQueue(label: "locsp.python.runtime")
@@ -218,32 +218,76 @@ final class PythonGPSBridge: @unchecked Sendable {
         if isInitialized { return }
 
         guard let resourcePath = Bundle.main.resourcePath else {
-            throw LocSPError.pythonInitFailed
+            throw LocSPError.pythonInitFailed("Bundle resourcePath nil")
         }
 
         let pythonBundle = "\(resourcePath)/PythonBundle"
         let stdlib = "\(pythonBundle)/python3.11"
         let sitePackages = "\(pythonBundle)/site-packages"
-        let pythonPath = "\(stdlib):\(sitePackages):\(resourcePath)"
+        let fm = FileManager.default
 
-        setenv("PYTHONHOME", pythonBundle, 1)
-        setenv("PYTHONPATH", pythonPath, 1)
+        guard fm.fileExists(atPath: stdlib) else {
+            let contents = (try? fm.contentsOfDirectory(atPath: pythonBundle))?.joined(separator: ",") ?? "mancante"
+            throw LocSPError.pythonInitFailed("Stdlib non trovata (\(contents))")
+        }
+
+        let tmpDir = NSTemporaryDirectory()
+        setenv("TMPDIR", tmpDir, 1)
+        setenv("HOME", tmpDir, 1)
         setenv("PYTHONDONTWRITEBYTECODE", "1", 1)
 
-        Py_Initialize()
+        var config = PyConfig()
+        PyConfig_InitIsolatedConfig(&config)
+        config.install_signal_handlers = 0
+        config.write_bytecode = 0
+        config.user_site_directory = 0
+        config.use_environment = 0
+        config.module_search_paths_set = 1
+
+        _ = pythonBundle.withCString { PyConfig_SetBytesString(&config, &config.home, $0) }
+        _ = stdlib.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
+        _ = sitePackages.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
+        _ = resourcePath.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
+
+        let status = Py_InitializeFromConfig(&config)
+        PyConfig_Clear(&config)
+
+        if PyStatus_Exception(status) != 0 {
+            let errMsg = status.err_msg.map { String(cString: $0) } ?? "Py_InitializeFromConfig fallito"
+            throw LocSPError.pythonInitFailed(errMsg)
+        }
 
         guard let modName = PyUnicode_FromString("gps_bridge") else {
-            throw LocSPError.pythonInitFailed
+            throw LocSPError.pythonInitFailed("PyUnicode gps_bridge nil")
         }
         defer { Py_DecRef(modName) }
 
         guard let module = PyImport_Import(modName) else {
-            PyErr_Print()
-            throw LocSPError.pythonInitFailed
+            let pyErr = fetchPythonError()
+            throw LocSPError.pythonInitFailed("Import gps_bridge: \(pyErr)")
         }
 
         self.bridgeModule = module
         self.isInitialized = true
+    }
+
+    private func fetchPythonError() -> String {
+        guard PyErr_Occurred() != nil else { return "errore sconosciuto" }
+        var pType: UnsafeMutablePointer<PyObject>?
+        var pValue: UnsafeMutablePointer<PyObject>?
+        var pTrace: UnsafeMutablePointer<PyObject>?
+        PyErr_Fetch(&pType, &pValue, &pTrace)
+        PyErr_NormalizeException(&pType, &pValue, &pTrace)
+
+        var desc = "Eccezione Python"
+        if let val = pValue, let strObj = PyObject_Str(val), let cStr = PyUnicode_AsUTF8(strObj) {
+            desc = String(cString: cStr)
+            Py_DecRef(strObj)
+        }
+        if let pType { Py_DecRef(pType) }
+        if let pValue { Py_DecRef(pValue) }
+        if let pTrace { Py_DecRef(pTrace) }
+        return desc
     }
 
     func setLocation(pairingPath: String, lat: Double, lon: Double) async throws {
@@ -253,20 +297,25 @@ final class PythonGPSBridge: @unchecked Sendable {
                     try self.initializeIfNeeded()
                     guard let module = self.bridgeModule,
                           let funcObj = PyObject_GetAttrString(module, "set_location") else {
-                        throw LocSPError.pythonInitFailed
+                        throw LocSPError.pythonInitFailed("set_location non trovata")
                     }
                     defer { Py_DecRef(funcObj) }
 
-                    let args = PyTuple_New(3)
+                    guard let args = PyTuple_New(3),
+                          let arg0 = PyUnicode_FromString(pairingPath),
+                          let arg1 = PyFloat_FromDouble(lat),
+                          let arg2 = PyFloat_FromDouble(lon) else {
+                        throw LocSPError.pythonInitFailed("Errore creazione argomenti")
+                    }
                     defer { Py_DecRef(args) }
 
-                    PyTuple_SetItem(args, 0, PyUnicode_FromString(pairingPath))
-                    PyTuple_SetItem(args, 1, PyFloat_FromDouble(lat))
-                    PyTuple_SetItem(args, 2, PyFloat_FromDouble(lon))
+                    PyTuple_SetItem(args, 0, arg0)
+                    PyTuple_SetItem(args, 1, arg1)
+                    PyTuple_SetItem(args, 2, arg2)
 
                     guard let res = PyObject_CallObject(funcObj, args) else {
-                        PyErr_Print()
-                        throw LocSPError.commandFailed("Eccezione interna Python")
+                        let pyErr = self.fetchPythonError()
+                        throw LocSPError.commandFailed(pyErr)
                     }
                     defer { Py_DecRef(res) }
 
