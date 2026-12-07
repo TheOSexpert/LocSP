@@ -26,6 +26,9 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET=17.0
           export RUSTFLAGS="-C link-arg=-mios-version-min=17.0"
           git clone --depth 1 https://github.com/jkcoxson/idevice.git /tmp/idevice
+          echo "=== FFI SIGNATURES ==="
+          grep -rn -A 6 'extern "C" fn' /tmp/idevice/ffi/src/ | grep -E "tcp_provider|core_device_proxy|rsd_handshake|remote_server|location_simulation|pairing_file|init|crypto|rustls" -A 5 || true
+          echo "======================"
           cd /tmp/idevice/ffi
           cargo rustc --release --target aarch64-apple-ios --lib -- --crate-type staticlib
           mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"

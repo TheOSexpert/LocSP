@@ -257,10 +257,11 @@ private final class DVTLocationSession: @unchecked Sendable {
             addr.sin_port = in_port_t(62078).bigEndian
             inet_pton(AF_INET, ip, &addr.sin_addr)
 
+            let addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let provErr = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                     "LocSP".withCString { labelPtr in
-                        idevice_tcp_provider_new(sockPtr, validPairing, labelPtr, &currentProvider)
+                        idevice_tcp_provider_new(sockPtr, addrLen, validPairing, labelPtr, &currentProvider)
                     }
                 }
             }
