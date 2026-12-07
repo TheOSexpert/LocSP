@@ -45,6 +45,9 @@ final class LocationManager: ObservableObject {
 
     init() {
         hasPairingFile = FileManager.default.fileExists(atPath: pairingFileURL.path)
+        if let lastStep = UserDefaults.standard.string(forKey: "LocSP_LastStep"), !lastStep.isEmpty {
+            statusMessage = "Ultimo step: \(lastStep)"
+        }
     }
 
     func savePairingFile(from sourceURL: URL) {
@@ -63,6 +66,7 @@ final class LocationManager: ObservableObject {
             session?.close()
             session = nil
             hasPairingFile = true
+            UserDefaults.standard.removeObject(forKey: "LocSP_LastStep")
             statusMessage = "Pairing file salvato."
         } catch {
             statusMessage = "Errore salvataggio: \(error.localizedDescription)"
@@ -223,68 +227,121 @@ private final class DVTLocationSession: @unchecked Sendable {
     private var remoteServer: OpaquePointer?
     private var locClient: OpaquePointer?
 
+    private static func logStep(_ step: String) {
+        UserDefaults.standard.set(step, forKey: "LocSP_LastStep")
+        UserDefaults.standard.synchronize()
+    }
+
     init(pairingPath: String, tunnelIP: String) throws {
-        guard idevice_pairing_file_read(pairingPath, &pairingFile) == nil, let validPairing = pairingFile else {
+        Self.logStep("1. Read pairing")
+        let readErr = pairingPath.withCString { cPath in
+            idevice_pairing_file_read(cPath, &pairingFile)
+        }
+        guard readErr == nil, let validPairing = pairingFile else {
+            if let readErr { idevice_error_free(readErr) }
+            Self.logStep("")
             throw LocSPError.invalidPairingFile
         }
 
-        let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.1", "10.7.0.2", "10.7.0.0", "10.7.1.2", "127.0.0.1"])) as! [String]
+        let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.1", "10.7.0.2"])) as! [String]
         var connectedProxy: OpaquePointer?
 
         for ip in candidateIPs {
+            Self.logStep("2. TCP provider \(ip):62078")
             var currentProvider: OpaquePointer?
             var currentProxy: OpaquePointer?
 
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(0).bigEndian
+            addr.sin_port = in_port_t(62078).bigEndian
             inet_pton(AF_INET, ip, &addr.sin_addr)
 
             let provErr = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    idevice_tcp_provider_new(sockPtr, validPairing, "LocSP", &currentProvider)
+                    "LocSP".withCString { labelPtr in
+                        idevice_tcp_provider_new(sockPtr, validPairing, labelPtr, &currentProvider)
+                    }
                 }
             }
 
             guard provErr == nil, let validProvider = currentProvider else {
+                if let provErr { idevice_error_free(provErr) }
                 continue
             }
 
-            if core_device_proxy_connect(validProvider, &currentProxy) == nil, let validProxy = currentProxy {
+            Self.logStep("3. CoreDeviceProxy connect \(ip)")
+            let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
+            if proxyErr == nil, let validProxy = currentProxy {
                 self.provider = validProvider
                 self.proxyClient = validProxy
                 connectedProxy = validProxy
                 break
             } else {
+                if let proxyErr { idevice_error_free(proxyErr) }
                 idevice_provider_free(validProvider)
             }
         }
 
         guard let validProxy = connectedProxy else {
             close()
+            Self.logStep("")
             throw LocSPError.proxyConnectionFailed
         }
 
-        guard core_device_proxy_create_tcp_adapter(validProxy, &adapterStream) == nil, let validAdapter = adapterStream else {
+        Self.logStep("4. Create TCP adapter")
+        if let err = core_device_proxy_create_tcp_adapter(validProxy, &adapterStream) {
+            idevice_error_free(err)
             close()
+            Self.logStep("")
+            throw LocSPError.rsdHandshakeFailed
+        }
+        guard let validAdapter = adapterStream else {
+            close()
+            Self.logStep("")
             throw LocSPError.rsdHandshakeFailed
         }
 
-        guard rsd_handshake_new(validAdapter, &rsdHandshake) == nil, let validRsd = rsdHandshake else {
+        Self.logStep("5. RSD handshake")
+        if let err = rsd_handshake_new(validAdapter, &rsdHandshake) {
+            idevice_error_free(err)
             close()
+            Self.logStep("")
+            throw LocSPError.rsdHandshakeFailed
+        }
+        guard let validRsd = rsdHandshake else {
+            close()
+            Self.logStep("")
             throw LocSPError.rsdHandshakeFailed
         }
 
-        guard remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) == nil, let validServer = remoteServer else {
+        Self.logStep("6. Remote server connect RSD")
+        if let err = remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) {
+            idevice_error_free(err)
             close()
+            Self.logStep("")
+            throw LocSPError.locationServiceFailed
+        }
+        guard let validServer = remoteServer else {
+            close()
+            Self.logStep("")
             throw LocSPError.locationServiceFailed
         }
 
-        guard location_simulation_new(validServer, &locClient) == nil, locClient != nil else {
+        Self.logStep("7. Location simulation new")
+        if let err = location_simulation_new(validServer, &locClient) {
+            idevice_error_free(err)
             close()
+            Self.logStep("")
             throw LocSPError.locationServiceFailed
         }
+        guard locClient != nil else {
+            close()
+            Self.logStep("")
+            throw LocSPError.locationServiceFailed
+        }
+
+        Self.logStep("")
     }
 
     func setLocation(latitude: Double, longitude: Double) throws {
