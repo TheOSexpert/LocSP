@@ -48,16 +48,23 @@ jobs:
             fi
           fi
 
-          # Individua la directory python3.11 che contiene effettivamente encodings/__init__.py
+          # Copia la stdlib python3.11 (incluso lib-dynload)
           ENC_INIT=$(find /tmp/py_support -path "*/python3.11/encodings/__init__.py" | head -n 1)
           if [ -z "$ENC_INIT" ]; then
-            echo "ERRORE: encodings/__init__.py non trovato in /tmp/py_support!"
-            find /tmp/py_support -maxdepth 5
+            echo "ERRORE: encodings/__init__.py non trovato!"
             exit 1
           fi
           STDLIB_PATH=$(dirname "$(dirname "$ENC_INIT")")
-          echo "Copia stdlib da: $STDLIB_PATH"
           cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11"
+
+          # Assicura che lib-dynload sia presente (cercandolo ovunque nel slice arm64 device)
+          DYNLOAD_SRC=$(find /tmp/py_support -type d -name "lib-dynload" | grep -v "simulator" | head -n 1)
+          if [ -n "$DYNLOAD_SRC" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11/lib-dynload"
+            cp -R "$DYNLOAD_SRC/"* "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11/lib-dynload/"
+          fi
+          echo "File in lib-dynload:"
+          ls -la "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11/lib-dynload" || true
 
           PY311="$(command -v python3.11 || echo /usr/local/bin/python3.11)"
           "$PY311" -m pip install --upgrade pip
@@ -108,6 +115,9 @@ jobs:
             FW_SRC=$(find "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework" -type d -name "Python.framework" | grep -v "simulator" | head -n 1)
             cp -R "$FW_SRC" Payload/LocSP.app/Frameworks/
           fi
+          # Copia tutti i .so nativi iOS anche in Frameworks/ così iOS/LiveContainer li firmano e autorizzano dlopen
+          find Payload/LocSP.app/PythonBundle -name "*.so" -exec cp {} Payload/LocSP.app/Frameworks/ \;
+          ls -la Payload/LocSP.app/Frameworks/ | head -n 30
           zip -r LocSP-unsigned.ipa Payload
 
       - name: Upload IPA Artifact

@@ -221,6 +221,8 @@ final class PythonGPSBridge: @unchecked Sendable {
             throw LocSPError.pythonInitFailed("Bundle resourcePath nil")
         }
 
+        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+        let frameworksPath = Bundle.main.privateFrameworksPath ?? "\(Bundle.main.bundlePath)/Frameworks"
         let pythonBundle = "\(resourcePath)/PythonBundle"
         let stdlib = "\(pythonBundle)/python3.11"
         let libDynload = "\(stdlib)/lib-dynload"
@@ -246,7 +248,7 @@ final class PythonGPSBridge: @unchecked Sendable {
         config.module_search_paths_set = 1
 
         config.home = pythonBundle.withCString { Py_DecodeLocale($0, nil) }
-        for path in [stdlib, libDynload, sitePackages, resourcePath] {
+        for path in [docsDir, frameworksPath, stdlib, libDynload, sitePackages, resourcePath] {
             _ = path.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
         }
 
