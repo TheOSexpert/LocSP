@@ -31,15 +31,10 @@ jobs:
           mkdir -p /tmp/py_support
           tar -xzf /tmp/python-ios.tar.gz -C /tmp/py_support
 
-          echo "Contenuto estratto:"
-          find /tmp/py_support -maxdepth 4
-
-          # Cerca Python.xcframework ovunque nell'archivio estratto
           XC_PATH=$(find /tmp/py_support -type d -name "Python.xcframework" | head -n 1)
           if [ -n "$XC_PATH" ]; then
             cp -R "$XC_PATH" "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework"
           else
-            # Fallback se il tar contiene direttamente ios-arm64/Python.framework + Headers
             FW_PATH=$(find /tmp/py_support -type d -name "Python.framework" | grep -i "arm64" | grep -v "simulator" | head -n 1)
             HDR_PATH=$(find /tmp/py_support -type d -name "Headers" | head -n 1)
             if [ -n "$FW_PATH" ]; then
@@ -53,10 +48,6 @@ jobs:
             fi
           fi
 
-          # Verifica esplicita che Python.xcframework esista
-          ls -la "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework"
-
-          # Copia la standard library python3.11
           STDLIB_PATH=$(find /tmp/py_support -type d -name "python3.11" | grep -v "Headers" | head -n 1)
           if [ -z "$STDLIB_PATH" ]; then
             echo "ERRORE: Standard library python3.11 non trovata!"
@@ -97,6 +88,7 @@ jobs:
             -scheme LocSP \
             -configuration Release \
             -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
             -archivePath build/LocSP.xcarchive \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -106,6 +98,12 @@ jobs:
         run: |
           mkdir -p Payload
           cp -r build/LocSP.xcarchive/Products/Applications/LocSP.app Payload/
+          mkdir -p Payload/LocSP.app/Frameworks
+          if [ ! -d "Payload/LocSP.app/Frameworks/Python.framework" ]; then
+            FW_SRC=$(find "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework" -type d -name "Python.framework" | grep -v "simulator" | head -n 1)
+            cp -R "$FW_SRC" Payload/LocSP.app/Frameworks/
+          fi
+          ls -la Payload/LocSP.app/Frameworks/
           zip -r LocSP-unsigned.ipa Payload
 
       - name: Upload IPA Artifact
