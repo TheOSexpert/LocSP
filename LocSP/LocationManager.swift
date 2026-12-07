@@ -244,48 +244,53 @@ private final class DVTLocationSession: @unchecked Sendable {
         }
 
         let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.2", "10.7.0.1"])) as! [String]
-        let candidatePorts: [UInt16] = [62078, 0, 49152]
         var connectedProxy: OpaquePointer?
         var lastRustError = "Nessun endpoint raggiungibile"
 
-        outerLoop: for ip in candidateIPs {
-            for port in candidatePorts {
-                Self.logStep("2. TCP \(ip):\(port)")
-                var currentProvider: OpaquePointer?
-                var currentProxy: OpaquePointer?
+        for ip in candidateIPs {
+            Self.logStep("2. TCP \(ip):62078")
+            var currentProvider: OpaquePointer?
+            var currentProxy: OpaquePointer?
 
-                let provErr = ip.withCString { ipPtr in
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(62078).bigEndian
+            inet_pton(AF_INET, ip, &addr.sin_addr)
+
+            let provErr = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                     "LocSP".withCString { labelPtr in
-                        idevice_tcp_provider_new(ipPtr, port, validPairing, labelPtr, &currentProvider)
+                        idevice_tcp_provider_new(sockPtr, validPairing, labelPtr, &currentProvider)
                     }
                 }
+            }
 
-                guard provErr == nil, let validProvider = currentProvider else {
-                    if let provErr {
-                        if let msgPtr = provErr.pointee.message {
-                            lastRustError = "\(ip):\(port) prov -> \(String(cString: msgPtr))"
-                        }
-                        idevice_error_free(provErr)
+            guard provErr == nil, let validProvider = currentProvider else {
+                if let provErr {
+                    if let msgPtr = provErr.pointee.message {
+                        lastRustError = "\(ip) prov -> \(String(cString: msgPtr))"
                     }
-                    continue
+                    idevice_error_free(provErr)
                 }
+                continue
+            }
 
-                Self.logStep("3. Proxy connect \(ip):\(port)")
-                let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
-                if proxyErr == nil, let validProxy = currentProxy {
-                    self.provider = validProvider
-                    self.proxyClient = validProxy
-                    connectedProxy = validProxy
-                    break outerLoop
-                } else {
-                    if let proxyErr {
-                        if let msgPtr = proxyErr.pointee.message {
-                            lastRustError = "\(ip):\(port) -> \(String(cString: msgPtr))"
-                        }
-                        idevice_error_free(proxyErr)
+            Self.logStep("3. Proxy connect \(ip):62078")
+            let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
+            if proxyErr == nil, let validProxy = currentProxy {
+                self.provider = validProvider
+                self.proxyClient = validProxy
+                connectedProxy = validProxy
+                break
+            } else {
+                if let proxyErr {
+                    if let msgPtr = proxyErr.pointee.message {
+                        lastRustError = "\(ip) -> \(String(cString: msgPtr))"
                     }
-                    idevice_provider_free(validProvider)
+                    idevice_error_free(proxyErr)
                 }
+                idevice_provider_free(validProvider)
             }
         }
 
