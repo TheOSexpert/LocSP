@@ -1,4 +1,6 @@
 import importlib
+import importlib.abc
+import importlib.machinery
 import os
 import pkgutil
 import platform
@@ -12,51 +14,124 @@ if sys.platform == "ios":
     sys.platform = "darwin"
 platform.system = lambda: "Darwin"
 
-# 2. Stub per moduli POSIX/macOS vietati su iOS
-for _missing_mod in ("_posixsubprocess", "termios", "pty", "resource"):
-    if _missing_mod not in sys.modules:
-        try:
-            __import__(_missing_mod)
-        except ImportError:
-            _stub = types.ModuleType(_missing_mod)
-            if _missing_mod == "_posixsubprocess":
-                _stub.fork_exec = lambda *a, **kw: (_ for _ in ()).throw(OSError("fork_exec non supportato su iOS"))
-            sys.modules[_missing_mod] = _stub
 
-# 3. Stub per pacchetti C desktop di pymobiledevice3 non necessari su tunnel TCP iOS
 class _DummyException(Exception):
     pass
 
-def _register_stub_module(name: str, attrs: dict = None):
-    if name in sys.modules:
-        return
+
+def _make_dummy_module(name: str, attrs: dict = None) -> types.ModuleType:
     mod = types.ModuleType(name)
     mod.__path__ = []
+    mod.__file__ = f"<ios-stub:{name}>"
     if attrs:
         for k, v in attrs.items():
             setattr(mod, k, v)
-    sys.modules[name] = mod
+    return mod
 
-_register_stub_module("psutil", {
+
+def _register_stub(name: str, attrs: dict = None):
+    if name in sys.modules:
+        return
+    sys.modules[name] = _make_dummy_module(name, attrs)
+
+
+# 2. Stub per moduli della standard library POSIX/macOS assenti o vietati su iOS
+for _std_mod in (
+    "_posixsubprocess",
+    "_scproxy",
+    "termios",
+    "tty",
+    "pty",
+    "resource",
+    "grp",
+    "pwd",
+    "readline",
+    "_multiprocessing",
+):
+    if _std_mod not in sys.modules:
+        try:
+            __import__(_std_mod)
+        except ImportError:
+            attrs = {}
+            if _std_mod == "_posixsubprocess":
+                attrs["fork_exec"] = lambda *a, **kw: (_ for _ in ()).throw(OSError("fork_exec non supportato su iOS"))
+            elif _std_mod == "_scproxy":
+                attrs["_get_proxy_settings"] = lambda: {}
+                attrs["_get_proxies"] = lambda: {}
+            elif _std_mod == "termios":
+                attrs["tcgetattr"] = lambda fd: [0, 0, 0, 0, 0, 0, []]
+                attrs["tcsetattr"] = lambda *a, **kw: None
+                attrs["TCSANOW"] = 0
+                attrs["ECHO"] = 8
+                attrs["ICANON"] = 2
+            elif _std_mod == "pwd":
+                attrs["getpwuid"] = lambda uid: ("mobile", "x", uid, uid, "", "/var/mobile", "/bin/sh")
+                attrs["getpwnam"] = lambda name: ("mobile", "x", 501, 501, "", "/var/mobile", "/bin/sh")
+            elif _std_mod == "grp":
+                attrs["getgrgid"] = lambda gid: ("mobile", "x", gid, [])
+                attrs["getgrnam"] = lambda name: ("mobile", "x", 501, [])
+            _register_stub(_std_mod, attrs)
+
+# 3. Stub per pacchetti C desktop rimossi dal bundle iOS (evita ImportError su _*.so mancanti)
+_register_stub("psutil", {
     "Process": lambda *a, **kw: None,
     "process_iter": lambda *a, **kw: [],
     "pid_exists": lambda *a, **kw: False,
     "net_if_addrs": lambda *a, **kw: {},
 })
-_register_stub_module("psutil._psutil_osx")
-_register_stub_module("psutil._psutil_posix")
-_register_stub_module("sslpsk_pmd3", {"wrap_socket": lambda *a, **kw: a[0] if a else None})
-_register_stub_module("pylzss", {"decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
-_register_stub_module("backports")
-_register_stub_module("backports.zstd", {
+_register_stub("psutil._psutil_osx")
+_register_stub("psutil._psutil_posix")
+_register_stub("sslpsk_pmd3", {"wrap_socket": lambda *a, **kw: a[0] if a else None})
+_register_stub("pylzss", {"decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
+_register_stub("backports")
+_register_stub("backports.zstd", {
     "ZstdError": _DummyException,
     "ZstdCompressor": object,
     "ZstdDecompressor": object,
     "compress": lambda data, *a, **kw: data,
     "decompress": lambda data, *a, **kw: data,
 })
-_register_stub_module("qh3")
-_register_stub_module("qh3._hazmat", {"Error": _DummyException})
+_register_stub("qh3")
+_register_stub("qh3._hazmat", {"Error": _DummyException})
+_register_stub("PIL")
+_register_stub("PIL.Image", {"Image": object, "open": lambda *a, **kw: None})
+_register_stub("Crypto")
+_register_stub("Crypto.Cipher")
+_register_stub("Crypto.Hash")
+_register_stub("Crypto.Util")
+_register_stub("pydantic_core", {"__version__": "2.0.0", "SchemaValidator": object, "ValidationError": _DummyException})
+_register_stub("chardet", {"detect": lambda b: {"encoding": "utf-8", "confidence": 1.0}})
+_register_stub("wcwidth", {"wcwidth": lambda c: 1, "wcswidth": lambda s: len(s)})
+
+
+# 4. Catch-all import hook per eventuali moduli C opzionali non critici (es. _rust, _c_ext, ecc.)
+class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    _BLOCKED_PREFIXES = (
+        "PIL.",
+        "Crypto.",
+        "qh3.",
+        "pylzss.",
+        "psutil.",
+        "pydantic_core.",
+        "chardet.",
+        "sslpsk_pmd3.",
+    )
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname.startswith(self._BLOCKED_PREFIXES):
+            return importlib.machinery.ModuleSpec(fullname, self)
+        return None
+
+    def create_module(self, spec):
+        return _make_dummy_module(spec.name, {"Error": _DummyException})
+
+    def exec_module(self, module):
+        pass
+
+
+if not any(isinstance(f, _IOSOptionalCExtFallback) for f in sys.meta_path):
+    sys.meta_path.append(_IOSOptionalCExtFallback())
+
 
 _active_lockdown = None
 _active_dvt = None
@@ -170,7 +245,9 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
         return "ERR: Nessuna sessione attiva"
     except Exception as e:
         _close_all()
-        return f"ERR: {type(e).__name__}: {e}"
+        tb = traceback.format_exc().strip().splitlines()
+        hint = tb[-2].strip() if len(tb) >= 2 else ""
+        return f"ERR: {type(e).__name__}: {e} ({hint})"
 
 
 def clear_location() -> str:
