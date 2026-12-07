@@ -36,7 +36,7 @@ final class LocationManager: ObservableObject {
 
     private var session: DVTLocationSession?
     private var walkTask: Task<Void, Never>?
-    private let tunnelAddress = "10.7.0.1"
+    private let tunnelAddress = "10.7.0.2"
 
     private var pairingFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -243,59 +243,74 @@ private final class DVTLocationSession: @unchecked Sendable {
             throw LocSPError.invalidPairingFile
         }
 
-        let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.1", "10.7.0.2"])) as! [String]
+        let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.2", "10.7.0.1"])) as! [String]
+        let candidatePorts: [UInt16] = [0, 49152, 62078]
         var connectedProxy: OpaquePointer?
+        var lastRustError = "Nessun endpoint raggiungibile"
 
-        for ip in candidateIPs {
-            Self.logStep("2. TCP provider \(ip):62078")
-            var currentProvider: OpaquePointer?
-            var currentProxy: OpaquePointer?
+        outerLoop: for ip in candidateIPs {
+            for port in candidatePorts {
+                Self.logStep("2. TCP \(ip):\(port)")
+                var currentProvider: OpaquePointer?
+                var currentProxy: OpaquePointer?
 
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(62078).bigEndian
-            inet_pton(AF_INET, ip, &addr.sin_addr)
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = in_port_t(port).bigEndian
+                inet_pton(AF_INET, ip, &addr.sin_addr)
 
-            let addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let provErr = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    "LocSP".withCString { labelPtr in
-                        idevice_tcp_provider_new(sockPtr, addrLen, validPairing, labelPtr, &currentProvider)
+                let addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let provErr = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        "LocSP".withCString { labelPtr in
+                            idevice_tcp_provider_new(sockPtr, addrLen, validPairing, labelPtr, &currentProvider)
+                        }
                     }
                 }
-            }
 
-            guard provErr == nil, let validProvider = currentProvider else {
-                if let provErr { idevice_error_free(provErr) }
-                continue
-            }
+                guard provErr == nil, let validProvider = currentProvider else {
+                    if let provErr {
+                        if let msgPtr = provErr.pointee.message {
+                            lastRustError = "\(ip):\(port) prov -> \(String(cString: msgPtr))"
+                        }
+                        idevice_error_free(provErr)
+                    }
+                    continue
+                }
 
-            Self.logStep("3. CoreDeviceProxy connect \(ip)")
-            let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
-            if proxyErr == nil, let validProxy = currentProxy {
-                self.provider = validProvider
-                self.proxyClient = validProxy
-                connectedProxy = validProxy
-                break
-            } else {
-                if let proxyErr { idevice_error_free(proxyErr) }
-                idevice_provider_free(validProvider)
+                Self.logStep("3. Proxy connect \(ip):\(port)")
+                let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
+                if proxyErr == nil, let validProxy = currentProxy {
+                    self.provider = validProvider
+                    self.proxyClient = validProxy
+                    connectedProxy = validProxy
+                    break outerLoop
+                } else {
+                    if let proxyErr {
+                        if let msgPtr = proxyErr.pointee.message {
+                            lastRustError = "\(ip):\(port) -> \(String(cString: msgPtr))"
+                        }
+                        idevice_error_free(proxyErr)
+                    }
+                    idevice_provider_free(validProvider)
+                }
             }
         }
 
         guard let validProxy = connectedProxy else {
             close()
             Self.logStep("")
-            throw LocSPError.proxyConnectionFailed
+            throw LocSPError.commandFailed(lastRustError)
         }
 
         Self.logStep("4. Create TCP adapter")
         if let err = core_device_proxy_create_tcp_adapter(validProxy, &adapterStream) {
+            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore adapter"
             idevice_error_free(err)
             close()
             Self.logStep("")
-            throw LocSPError.rsdHandshakeFailed
+            throw LocSPError.commandFailed(msg)
         }
         guard let validAdapter = adapterStream else {
             close()
@@ -305,10 +320,11 @@ private final class DVTLocationSession: @unchecked Sendable {
 
         Self.logStep("5. RSD handshake")
         if let err = rsd_handshake_new(validAdapter, &rsdHandshake) {
+            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore RSD"
             idevice_error_free(err)
             close()
             Self.logStep("")
-            throw LocSPError.rsdHandshakeFailed
+            throw LocSPError.commandFailed(msg)
         }
         guard let validRsd = rsdHandshake else {
             close()
@@ -318,10 +334,11 @@ private final class DVTLocationSession: @unchecked Sendable {
 
         Self.logStep("6. Remote server connect RSD")
         if let err = remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) {
+            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore RemoteServer"
             idevice_error_free(err)
             close()
             Self.logStep("")
-            throw LocSPError.locationServiceFailed
+            throw LocSPError.commandFailed(msg)
         }
         guard let validServer = remoteServer else {
             close()
@@ -331,10 +348,11 @@ private final class DVTLocationSession: @unchecked Sendable {
 
         Self.logStep("7. Location simulation new")
         if let err = location_simulation_new(validServer, &locClient) {
+            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore LocationSimulation"
             idevice_error_free(err)
             close()
             Self.logStep("")
-            throw LocSPError.locationServiceFailed
+            throw LocSPError.commandFailed(msg)
         }
         guard locClient != nil else {
             close()
