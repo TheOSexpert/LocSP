@@ -19,6 +19,7 @@ typedef struct {
     const char *message;
 } IdeviceFfiError;
 
+void locsp_init_tls(void);
 void idevice_error_free(IdeviceFfiError *err);
 
 IdeviceFfiError *idevice_pairing_file_read(const char *path, IdevicePairingFile **pairing_file);
