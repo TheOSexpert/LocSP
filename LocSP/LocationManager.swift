@@ -1,6 +1,7 @@
 import Foundation
 import CoreLocation
 import Combine
+import Network
 
 enum LocSPError: LocalizedError {
     case invalidPairingFile
@@ -206,8 +207,48 @@ final class LocationManager: ObservableObject {
         }
     }
 
+    private func warmUpLocalNetwork(host: String, port: UInt16) async -> String? {
+        await withCheckedContinuation { continuation in
+            let endpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host(host),
+                port: NWEndpoint.Port(rawValue: port)!
+            )
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            let conn = NWConnection(to: endpoint, using: params)
+            let queue = DispatchQueue(label: "locsp.nw.warmup")
+            var resumed = false
+
+            let finish: (String?) -> Void = { errMsg in
+                guard !resumed else { return }
+                resumed = true
+                conn.cancel()
+                continuation.resume(returning: errMsg)
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finish(nil)
+                case .failed(let err):
+                    finish("NW \(host): \(err.localizedDescription)")
+                case .waiting(let err):
+                    finish("NW wait \(host): \(err.localizedDescription)")
+                default:
+                    break
+                }
+            }
+
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2.0) {
+                finish(nil)
+            }
+        }
+    }
+
     private func ensureSession() async throws {
         if session != nil { return }
+        _ = await warmUpLocalNetwork(host: "10.7.0.2", port: 62078)
         let path = pairingFileURL.path
         let ip = tunnelAddress
         let newSession = try await Task.detached(priority: .userInitiated) {
@@ -234,7 +275,7 @@ private final class DVTLocationSession: @unchecked Sendable {
     init(pairingPath: String, tunnelIP: String) throws {
         let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.2", "10.7.0.1"])) as! [String]
         var connectedProxy: OpaquePointer?
-        var lastRustError = "Nessun endpoint raggiungibile"
+        var errors: [String] = []
 
         for ip in candidateIPs {
             Self.logStep("1. Read pairing for \(ip)")
@@ -269,7 +310,7 @@ private final class DVTLocationSession: @unchecked Sendable {
             guard provErr == nil, let validProvider = currentProvider else {
                 if let provErr {
                     if let msgPtr = provErr.pointee.message {
-                        lastRustError = "\(ip) prov -> \(String(cString: msgPtr))"
+                        errors.append("\(ip) prov: \(String(cString: msgPtr))")
                     }
                     idevice_error_free(provErr)
                 }
@@ -277,7 +318,6 @@ private final class DVTLocationSession: @unchecked Sendable {
                 continue
             }
 
-            // idevice_tcp_provider_new ha preso ownership di validPairing: non liberarlo più
             Self.logStep("3. Proxy connect \(ip):62078")
             let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
             if proxyErr == nil, let validProxy = currentProxy {
@@ -288,7 +328,7 @@ private final class DVTLocationSession: @unchecked Sendable {
             } else {
                 if let proxyErr {
                     if let msgPtr = proxyErr.pointee.message {
-                        lastRustError = "\(ip) -> \(String(cString: msgPtr))"
+                        errors.append("\(ip): \(String(cString: msgPtr))")
                     }
                     idevice_error_free(proxyErr)
                 }
@@ -299,7 +339,7 @@ private final class DVTLocationSession: @unchecked Sendable {
         guard let validProxy = connectedProxy else {
             close()
             Self.logStep("")
-            throw LocSPError.commandFailed(lastRustError)
+            throw LocSPError.commandFailed(errors.joined(separator: " | "))
         }
 
         Self.logStep("4. Create TCP adapter")
