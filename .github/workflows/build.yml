@@ -1,4 +1,4 @@
-name: Build LocSP IPA
+name: Build LocSP IPA (Python + pymobiledevice3)
 
 on:
   push:
@@ -13,31 +13,44 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust iOS Target & XcodeGen
+      - name: Install XcodeGen & Python 3.11
         run: |
-          brew install xcodegen
-          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
-          rustup default stable
-          rustup target add aarch64-apple-ios
+          brew install xcodegen python@3.11
 
-      - name: Build idevice C-FFI Static Library
+      - name: Setup BeeWare Python.xcframework & pymobiledevice3
         run: |
-          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
-          export IPHONEOS_DEPLOYMENT_TARGET=17.0
-          export RUSTFLAGS="-C link-arg=-mios-version-min=17.0"
-          git clone --depth 1 https://github.com/jkcoxson/idevice.git /tmp/idevice
-          cd /tmp/idevice/ffi
-          cargo add rustls --no-default-features --features aws-lc-rs
-          cat << 'EOF' >> src/lib.rs
-
-          #[unsafe(no_mangle)]
-          pub extern "C" fn locsp_init_tls() {
-              let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-          }
-          EOF
-          cargo rustc --release --target aarch64-apple-ios --lib -- --crate-type staticlib
           mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"
-          cp /tmp/idevice/target/aarch64-apple-ios/release/libidevice_ffi.a "$GITHUB_WORKSPACE/LocSP/Vendor/"
+          mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages"
+
+          # Scarica Python.xcframework precompilato per iOS arm64 (BeeWare)
+          curl -L "https://github.com/beeware/Python-Apple-support/releases/download/3.11-b11/Python-3.11-iOS-support.b11.tar.gz" -o /tmp/python-ios.tar.gz
+          tar -xzf /tmp/python-ios.tar.gz -C /tmp/
+          cp -R /tmp/Python.xcframework "$GITHUB_WORKSPACE/LocSP/Vendor/"
+
+          # Copia la standard library Python
+          cp -R /tmp/Python.xcframework/ios-arm64/lib/python3.11 "$GITHUB_WORKSPACE/LocSP/PythonBundle/"
+
+          # Installa pymobiledevice3 e dipendenze pure-Python nel bundle dell'app
+          /opt/homebrew/bin/python3.11 -m pip install \
+            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --only-binary=:all: \
+            --platform ios_17_0_arm64_iphoneos \
+            --python-version 3.11 \
+            --implementation cp \
+            --abi cp311 \
+            cryptography cffi pycparser || true
+
+          /opt/homebrew/bin/python3.11 -m pip install \
+            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --no-deps \
+            pymobiledevice3 construct asn1 cryptography pykdebugparser \
+            qh3 aioquic pyimg4 remotezip developer_disk_image \
+            bpylist2 srp packaging requests urllib3 certifi charset-normalizer idna \
+            click coloredlogs humanfriendly tqdm hexdump opack2 wsproto h11
+
+          # Rimuove file inutili (.pyc / test) per mantenere leggera l'IPA
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
 
       - name: Generate Xcode Project
         run: xcodegen generate
