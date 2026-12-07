@@ -2,98 +2,97 @@ import SwiftUI
 import MapKit
 import UniformTypeIdentifiers
 
-enum MovementMode: String, CaseIterable, Identifiable {
+enum SpoofMode: String, CaseIterable {
     case singlePoint = "Punto Fisso"
-    case routeWalk = "Percorso A -> B"
-    var id: String { rawValue }
+    case routeWalk = "Percorso"
 }
 
-enum TravelSpeed: Double, CaseIterable, Identifiable {
-    case walk = 1.4      // ~5 km/h
-    case run = 3.5       // ~12.6 km/h
-    case drive = 13.8    // ~50 km/h
-    
-    var id: Double { rawValue }
-    var label: String {
+enum TravelSpeed: String, CaseIterable {
+    case walk = "Camminata (5 km/h)"
+    case bike = "Bici (18 km/h)"
+    case car = "Auto (50 km/h)"
+
+    var metersPerSecond: Double {
         switch self {
-        case .walk: return "Camminata"
-        case .run: return "Corsa"
-        case .drive: return "Auto"
+        case .walk: return 1.4
+        case .bike: return 5.0
+        case .car: return 13.9
         }
     }
 }
 
 struct ContentView: View {
-    @StateObject private var manager = LocationManager()
+    @StateObject private var locationManager = LocationManager()
     @State private var cameraPosition: MapCameraPosition = .automatic
-    
-    // Coordinate Punto A (o punto singolo) e Punto B (destinazione percorso)
-    @State private var pointA = CLLocationCoordinate2D(latitude: 40.6327, longitude: 17.9417)
-    @State private var pointB = CLLocationCoordinate2D(latitude: 40.6380, longitude: 17.9450)
+
+    // Modalità e coordinate
+    @State private var spoofMode: SpoofMode = .singlePoint
+    @State private var travelSpeed: TravelSpeed = .walk
+    @State private var selectedCoordinate = CLLocationCoordinate2D(latitude: 41.9028, longitude: 12.4964)
+    @State private var destinationCoordinate: CLLocationCoordinate2D?
     @State private var routePolyline: MKPolyline?
-    
-    // Modalità e velocità
-    @State private var mode: MovementMode = .singlePoint
-    @State private var speed: TravelSpeed = .walk
-    @State private var settingDestinationB = false
-    
-    // Barra di ricerca
+    @State private var routeCoordinates: [CLLocationCoordinate2D] = []
+
+    // Ricerca luoghi
     @State private var searchText = ""
     @State private var searchResults: [MKMapItem] = []
     @State private var isSearching = false
-    @State private var showFileImporter = false
-    
+
+    // Importazione pairing file
+    @State private var showingFileImporter = false
+
     var body: some View {
-        ZStack {
-            // 1. MAPPA INTERATTIVA
+        ZStack(alignment: .bottom) {
             MapReader { proxy in
                 Map(position: $cameraPosition) {
-                    Marker(mode == .singlePoint ? "Target GPS" : "Partenza (A)", coordinate: pointA)
-                        .tint(.red)
-                    
-                    if mode == .routeWalk {
-                        Marker("Destinazione (B)", coordinate: pointB)
-                            .tint(.green)
-                        
-                        if let current = manager.currentSimulatedCoordinate {
-                            Annotation("Posizione Attuale", coordinate: current) {
-                                Circle()
-                                    .fill(Color.blue)
-                                    .frame(width: 16, height: 16)
-                                    .overlay(Circle().stroke(Color.white, lineWidth: 3))
-                                    .shadow(radius: 4)
-                            }
+                    Annotation("Partenza / Posizione", coordinate: selectedCoordinate) {
+                        Image(systemName: "mappin.circle.fill")
+                            .font(.title)
+                            .foregroundColor(.red)
+                            .background(Circle().fill(.white))
+                    }
+
+                    if spoofMode == .routeWalk, let dest = destinationCoordinate {
+                        Annotation("Destinazione", coordinate: dest) {
+                            Image(systemName: "flag.checkered.circle.fill")
+                                .font(.title)
+                                .foregroundColor(.green)
+                                .background(Circle().fill(.white))
                         }
-                        
-                        if let routePolyline {
-                            MapPolyline(routePolyline)
-                                .stroke(.blue, lineWidth: 5)
+                    }
+
+                    if let simCoord = locationManager.currentSimulatedCoordinate, locationManager.isWalkingRoute {
+                        Annotation("Posizione Attuale", coordinate: simCoord) {
+                            Circle()
+                                .fill(.blue)
+                                .frame(width: 16, height: 16)
+                                .overlay(Circle().stroke(.white, lineWidth: 2))
                         }
+                    }
+
+                    if spoofMode == .routeWalk, let polyline = routePolyline {
+                        MapPolyline(polyline)
+                            .stroke(.blue, lineWidth: 5)
                     }
                 }
                 .onTapGesture { position in
-                    guard let coordinate = proxy.convert(position, from: .local) else { return }
                     hideKeyboard()
-                    
-                    if mode == .singlePoint {
-                        pointA = coordinate
-                        if manager.isSimulating {
-                            manager.updateLocation(lat: coordinate.latitude, lon: coordinate.longitude)
-                        }
-                    } else {
-                        if settingDestinationB {
-                            pointB = coordinate
+                    if let coord = proxy.convert(position, from: .local) {
+                        if spoofMode == .singlePoint {
+                            selectedCoordinate = coord
+                            if locationManager.isSimulating {
+                                locationManager.updateLocation(lat: coord.latitude, lon: coord.longitude)
+                            }
                         } else {
-                            pointA = coordinate
+                            destinationCoordinate = coord
+                            calculateRoute()
                         }
-                        calculateRoute()
                     }
                 }
             }
             .ignoresSafeArea()
-            
-            // 2. OVERLAY SUPERIORE (BARRA DI RICERCA) & INFERIORE (PANNELLO CONTROLLI)
-            VStack {
+
+            VStack(spacing: 0) {
                 searchBarView
                 Spacer()
                 controlPanelView
@@ -104,34 +103,28 @@ struct ContentView: View {
             allowedContentTypes: [.item],
             allowsMultipleSelection: false
         ) { result in
-        
-        .onChange(of: mode) { _, newMode in
-            if newMode == .routeWalk {
-                calculateRoute()
-            } else {
-                manager.stopRouteWalk()
+            if case .success(let urls) = result, let url = urls.first {
+                locationManager.savePairingFile(from: url)
             }
         }
     }
-    
-    // MARK: - Barra di Ricerca MKLocalSearch
+
+    // MARK: - Barra di Ricerca
     private var searchBarView: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
             HStack {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(.secondary)
-                TextField("Cerca città, via o luogo...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .submitLabel(.search)
-                    .onSubmit { performSearch() }
-                    .onChange(of: searchText) { _, newValue in
-                        if newValue.count >= 3 {
-                            performSearch()
-                        } else if newValue.isEmpty {
-                            searchResults = []
-                        }
-                    }
-                
+                TextField(
+                    spoofMode == .singlePoint ? "Cerca luogo o indirizzo..." : "Cerca destinazione percorso...",
+                    text: $searchText
+                )
+                .textFieldStyle(.plain)
+                .submitLabel(.search)
+                .onSubmit {
+                    performSearch()
+                }
+
                 if !searchText.isEmpty {
                     Button(action: {
                         searchText = ""
@@ -145,19 +138,22 @@ struct ContentView: View {
             .padding(12)
             .background(.ultraThinMaterial)
             .cornerRadius(14)
-            .shadow(color: .black.opacity(0.1), radius: 5, y: 2)
-            
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+
             if !searchResults.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(searchResults.enumerated()), id: \.offset) { _, item in
-                            Button(action: { selectSearchResult(item) }) {
+                            Button(action: {
+                                selectSearchResult(item)
+                            }) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name ?? "Luogo")
-                                        .font(.subheadline.bold())
+                                        .font(.subheadline)
+                                        .fontWeight(.semibold)
                                         .foregroundColor(.primary)
-                                    if let title = item.placemark.title {
-                                        Text(title)
+                                    if let subtitle = item.placemark.title {
+                                        Text(subtitle)
                                             .font(.caption)
                                             .foregroundColor(.secondary)
                                             .lineLimit(1)
@@ -171,95 +167,105 @@ struct ContentView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 200)
+                .frame(maxHeight: 180)
                 .background(.ultraThinMaterial)
-                .cornerRadius(14)
+                .cornerRadius(12)
+                .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
             }
         }
         .padding(.horizontal)
         .padding(.top, 8)
     }
-    
+
     // MARK: - Pannello Controlli Inferiore
     private var controlPanelView: some View {
         VStack(spacing: 12) {
-            // Riga Pairing e Coordinate
             HStack {
-                let activeCoord = (mode == .routeWalk && settingDestinationB) ? pointB : pointA
-                Text(String(format: "%.5f, %.5f", activeCoord.latitude, activeCoord.longitude))
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Button(manager.hasPairingFile ? "Pairing OK" : "Importa Pairing") {
-                    showFileImporter = true
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(locationManager.hasPairingFile ? Color.green : Color.orange)
+                        .frame(width: 9, height: 9)
+                    Text(locationManager.hasPairingFile ? "Pairing OK" : "Pairing Mancante")
+                        .font(.caption)
+                        .fontWeight(.medium)
                 }
-                .font(.caption.bold())
-                .foregroundColor(manager.hasPairingFile ? .green : .orange)
+
+                Spacer()
+
+                Button(action: { showingFileImporter = true }) {
+                    Label("Importa Pairing", systemImage: "doc.badge.plus")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            
-            // Selettore Modalità (Punto Fisso vs Percorso A -> B)
-            Picker("Modalità", selection: $mode) {
-                ForEach(MovementMode.allCases) { m in
-                    Text(m.rawValue).tag(m)
+
+            Picker("Modalità", selection: $spoofMode) {
+                ForEach(SpoofMode.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
-            
-            // Controlli extra se siamo in modalità Percorso
-            if mode == .routeWalk {
-                HStack {
-                    Picker("Pin da spostare", selection: $settingDestinationB) {
-                        Text("Sposta A").tag(false)
-                        Text("Sposta B").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    
-                    Picker("Velocità", selection: $speed) {
-                        ForEach(TravelSpeed.allCases) { s in
-                            Text(s.label).tag(s)
-                        }
-                    }
-                    .pickerStyle(.menu)
+            .onChange(of: spoofMode) { _, newMode in
+                if newMode == .singlePoint {
+                    locationManager.stopRouteWalk()
                 }
             }
-            
-            // Pulsanti Principali Avvio / Stop
+
+            if spoofMode == .routeWalk {
+                Picker("Velocità", selection: $travelSpeed) {
+                    ForEach(TravelSpeed.allCases, id: \.self) { speed in
+                        Text(speed.rawValue).tag(speed)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(spacing: 2) {
+                Text(String(format: "Partenza: %.5f, %.5f", selectedCoordinate.latitude, selectedCoordinate.longitude))
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                if spoofMode == .routeWalk, let dest = destinationCoordinate {
+                    Text(String(format: "Destinazione: %.5f, %.5f", dest.latitude, dest.longitude))
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.green)
+                }
+            }
+
             HStack(spacing: 12) {
                 Button(action: {
-                    if mode == .singlePoint {
-                        manager.startSimulation(lat: pointA.latitude, lon: pointA.longitude)
+                    if spoofMode == .singlePoint {
+                        locationManager.startSimulation(lat: selectedCoordinate.latitude, lon: selectedCoordinate.longitude)
                     } else {
-                        let coords = routePolyline?.coordinates ?? [pointA, pointB]
-                        manager.startRouteWalk(coordinates: coords, speedMetersPerSecond: speed.rawValue)
+                        locationManager.startRouteWalk(coordinates: routeCoordinates, speedMetersPerSecond: travelSpeed.metersPerSecond)
                     }
                 }) {
                     Text(primaryButtonTitle)
                         .fontWeight(.semibold)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(manager.isWalkingRoute ? Color.orange : Color.blue)
-                        .foregroundColor(.white)
-                        .cornerRadius(12)
                 }
-                
-                if manager.isSimulating || manager.isWalkingRoute {
+                .buttonStyle(.borderedProminent)
+                .disabled(!locationManager.hasPairingFile || (spoofMode == .routeWalk && routeCoordinates.isEmpty))
+
+                if locationManager.isSimulating || locationManager.isWalkingRoute {
                     Button(action: {
-                        manager.stopSimulation()
+                        locationManager.stopSimulation()
                     }) {
-                        Text("Ripristina")
+                        Text("Stop")
                             .fontWeight(.semibold)
                             .padding(.vertical, 12)
                             .padding(.horizontal, 16)
-                            .background(Color.red)
-                            .foregroundColor(.white)
-                            .cornerRadius(12)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
                 }
             }
-            
-            if !manager.statusMessage.isEmpty {
-                Text(manager.statusMessage)
-                    .font(.caption2)
+
+            if !locationManager.statusMessage.isEmpty {
+                Text(locationManager.statusMessage)
+                    .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -268,77 +274,68 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
         .cornerRadius(20)
         .padding(.horizontal)
-        .padding(.bottom, 8)
+        .padding(.bottom, 10)
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
     }
-    
+
     private var primaryButtonTitle: String {
-        if mode == .singlePoint {
-            return manager.isSimulating ? "Aggiorna Punto" : "Simula Posizione"
+        if spoofMode == .singlePoint {
+            return locationManager.isSimulating ? "Aggiorna Posizione" : "Simula Posizione"
         } else {
-            return manager.isWalkingRoute ? "In movimento..." : "Avvia Percorso"
+            return locationManager.isWalkingRoute ? "In Cammino..." : "Avvia Percorso"
         }
     }
-    
+
     // MARK: - Funzioni Ricerca e Calcolo Percorso
     private func performSearch() {
+        guard !searchText.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = searchText
         let search = MKLocalSearch(request: request)
         search.start { response, _ in
-            guard let items = response?.mapItems else { return }
-            self.searchResults = Array(items.prefix(5))
+            self.searchResults = response?.mapItems ?? []
         }
     }
-    
+
     private func selectSearchResult(_ item: MKMapItem) {
         let coord = item.placemark.coordinate
-        searchText = item.name ?? ""
         searchResults = []
+        searchText = item.name ?? ""
         hideKeyboard()
-        
-        if mode == .routeWalk && settingDestinationB {
-            pointB = coord
-            calculateRoute()
-        } else {
-            pointA = coord
-            if mode == .routeWalk {
-                calculateRoute()
-            } else if manager.isSimulating {
-                manager.updateLocation(lat: coord.latitude, lon: coord.longitude)
+
+        if spoofMode == .singlePoint {
+            selectedCoordinate = coord
+            cameraPosition = .region(MKCoordinateRegion(center: coord, span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)))
+            if locationManager.isSimulating {
+                locationManager.updateLocation(lat: coord.latitude, lon: coord.longitude)
             }
-        }
-        
-        withAnimation {
-            cameraPosition = .region(MKCoordinateRegion(
-                center: coord,
-                span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
-            ))
+        } else {
+            destinationCoordinate = coord
+            calculateRoute()
         }
     }
-    
+
     private func calculateRoute() {
+        guard let dest = destinationCoordinate else { return }
         let request = MKDirections.Request()
-        request.source = MKMapItem(placemark: MKPlacemark(coordinate: pointA))
-        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: pointB))
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: selectedCoordinate))
+        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: dest))
         request.transportType = .walking
-        
+
         let directions = MKDirections(request: request)
         directions.calculate { response, _ in
-            if let route = response?.routes.first {
-                self.routePolyline = route.polyline
-            } else {
-                // Fallback linea retta se non ci sono strade pedonali
-                self.routePolyline = MKPolyline(coordinates: [pointA, pointB], count: 2)
-            }
+            guard let route = response?.routes.first else { return }
+            self.routePolyline = route.polyline
+            self.routeCoordinates = route.polyline.coordinates
+            self.cameraPosition = .rect(route.polyline.boundingMapRect.insetBy(dx: -500, dy: -500))
         }
     }
-    
+
     private func hideKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }
 
-// Estensione per estrarre l'array di coordinate da MKPolyline
 extension MKPolyline {
     var coordinates: [CLLocationCoordinate2D] {
         var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: pointCount)
