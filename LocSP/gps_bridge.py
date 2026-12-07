@@ -12,7 +12,7 @@ if sys.platform == "ios":
     sys.platform = "darwin"
 platform.system = lambda: "Darwin"
 
-# 2. Stub per moduli POSIX/macOS vietati su iOS (es. _posixsubprocess importato da subprocess)
+# 2. Stub per moduli POSIX/macOS vietati su iOS
 for _missing_mod in ("_posixsubprocess", "termios", "pty", "resource"):
     if _missing_mod not in sys.modules:
         try:
@@ -22,6 +22,29 @@ for _missing_mod in ("_posixsubprocess", "termios", "pty", "resource"):
             if _missing_mod == "_posixsubprocess":
                 _stub.fork_exec = lambda *a, **kw: (_ for _ in ()).throw(OSError("fork_exec non supportato su iOS"))
             sys.modules[_missing_mod] = _stub
+
+# 3. Stub per pacchetti C desktop di pymobiledevice3 non necessari su tunnel TCP iOS
+def _register_stub_module(name: str, attrs: dict = None):
+    if name in sys.modules:
+        return
+    mod = types.ModuleType(name)
+    mod.__path__ = []
+    if attrs:
+        for k, v in attrs.items():
+            setattr(mod, k, v)
+    sys.modules[name] = mod
+
+_register_stub_module("psutil", {
+    "Process": lambda *a, **kw: None,
+    "process_iter": lambda *a, **kw: [],
+    "pid_exists": lambda *a, **kw: False,
+    "net_if_addrs": lambda *a, **kw: {},
+})
+_register_stub_module("psutil._psutil_osx")
+_register_stub_module("psutil._psutil_posix")
+_register_stub_module("sslpsk_pmd3")
+_register_stub_module("pylzss")
+_register_stub_module("backports.zstd")
 
 _active_lockdown = None
 _active_dvt = None
