@@ -243,8 +243,8 @@ struct ContentView: View {
                         .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!locationManager.hasPairingFile || (spoofMode == .routeWalk && routeCoordinates.isEmpty))
-
+                .disabled(!locationManager.hasPairingFile || locationManager.isBusy || (spoofMode == .routeWalk && routeCoordinates.isEmpty))
+                
                 if locationManager.isSimulating || locationManager.isWalkingRoute {
                     Button(action: {
                         locationManager.stopSimulation()

@@ -14,6 +14,11 @@ targets:
           - "Vendor/**"
     info:
       path: LocSP/Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: "LocSP necessita dell'accesso alla rete locale per comunicare con il tunnel VPN di simulazione GPS."
+        NSBonjourServices:
+          - "_apple-mobdev2._tcp"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kred.locsp

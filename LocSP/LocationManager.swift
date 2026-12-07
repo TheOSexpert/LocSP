@@ -40,6 +40,7 @@ class LocationManager: ObservableObject {
     @Published var hasPairingFile = false
     @Published var statusMessage = ""
     @Published var currentSimulatedCoordinate: CLLocationCoordinate2D?
+    @Published var isBusy = false
 
     private let tunnelAddress = "10.7.0.1"
     private var walkTask: Task<Void, Never>?
@@ -75,12 +76,39 @@ class LocationManager: ObservableObject {
 
     // MARK: - Punto Fisso
     func startSimulation(lat: Double, lon: Double) {
-        guard hasPairingFile else {
-            statusMessage = "Importa prima il file di pairing!"
-            return
+        guard hasPairingFile, !isBusy else { return }
+        isBusy = true
+        statusMessage = "Connessione al tunnel..."
+
+        Task {
+            defer {
+                Task { @MainActor in self.isBusy = false }
+            }
+            do {
+                if session == nil {
+                    let path = pairingFileURL.path
+                    let ip = tunnelAddress
+                    let newSession = try await Task.detached(priority: .userInitiated) {
+                        try DVTLocationSession(pairingPath: path, tunnelIP: ip)
+                    }.value
+                    self.session = newSession
+                }
+
+                guard let activeSession = self.session else { return }
+                try await Task.detached(priority: .userInitiated) {
+                    try activeSession.setLocation(latitude: lat, longitude: lon)
+                }.value
+
+                self.isSimulating = true
+                self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
+            } catch {
+                self.session?.close()
+                self.session = nil
+                self.isSimulating = false
+                self.statusMessage = error.localizedDescription
+            }
         }
-        stopRouteWalk()
-        updateLocation(lat: lat, lon: lon)
     }
 
     func updateLocation(lat: Double, lon: Double) {
