@@ -54,11 +54,12 @@ class LocationManager: ObservableObject {
     }
 
     func savePairingFile(from sourceURL: URL) {
-        guard sourceURL.startAccessingSecurityScopedResource() else {
-            statusMessage = "Errore permessi lettura file."
-            return
+        let accessing = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
         }
-        defer { sourceURL.stopAccessingSecurityScopedResource() }
 
         do {
             if FileManager.default.fileExists(atPath: pairingFileURL.path) {
