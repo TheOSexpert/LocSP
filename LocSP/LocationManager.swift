@@ -1,53 +1,46 @@
 import Foundation
-import SwiftUI
 import CoreLocation
-
+import Combine
 
 enum LocSPError: LocalizedError {
-    case missingPairingFile
     case invalidPairingFile
-    case providerFailed
     case proxyConnectionFailed
     case rsdHandshakeFailed
     case locationServiceFailed
     case commandFailed(String)
 
-
     var errorDescription: String? {
         switch self {
-        case .missingPairingFile:
-            return "File di pairing mancante."
         case .invalidPairingFile:
-            return "File di pairing non valido o corrotto."
-        case .providerFailed:
-            return "Impossibile creare il provider TCP su 10.7.0.1."
+            return "File di pairing non valido o illeggibile."
         case .proxyConnectionFailed:
-            return "Connessione al tunnel fallita. Attiva la VPN di SideStore/StikDebug!"
+            return "Connessione al tunnel fallita. Controlla LocalDevVPN e Wi-Fi!"
         case .rsdHandshakeFailed:
-            return "Handshake RSD con iOS fallito."
+            return "Handshake RSD fallito."
         case .locationServiceFailed:
-            return "Servizio LocationSimulation non raggiungibile (attiva Modalità Sviluppatore)."
+            return "Servizio LocationSimulation non raggiungibile (monta DDI)."
         case .commandFailed(let msg):
-            return "Comando GPS fallito: \(msg)"
+            return "Errore comando GPS: \(msg)"
         }
     }
 }
 
 @MainActor
-class LocationManager: ObservableObject {
+final class LocationManager: ObservableObject {
+    @Published var hasPairingFile = false
     @Published var isSimulating = false
     @Published var isWalkingRoute = false
-    @Published var hasPairingFile = false
-    @Published var statusMessage = ""
-    @Published var currentSimulatedCoordinate: CLLocationCoordinate2D?
     @Published var isBusy = false
+    @Published var currentSimulatedCoordinate: CLLocationCoordinate2D?
+    @Published var statusMessage = ""
 
-    private let tunnelAddress = "10.7.0.1"
+    private var session: DVTLocationSession?
     private var walkTask: Task<Void, Never>?
+    private let tunnelAddress = "10.7.0.1"
 
     private var pairingFileURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("pairingFile.plist")
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("pairingFile.plist")
     }
 
     init() {
@@ -67,6 +60,8 @@ class LocationManager: ObservableObject {
                 try FileManager.default.removeItem(at: pairingFileURL)
             }
             try FileManager.default.copyItem(at: sourceURL, to: pairingFileURL)
+            session?.close()
+            session = nil
             hasPairingFile = true
             statusMessage = "Pairing file salvato."
         } catch {
@@ -74,26 +69,15 @@ class LocationManager: ObservableObject {
         }
     }
 
-    // MARK: - Punto Fisso
     func startSimulation(lat: Double, lon: Double) {
         guard hasPairingFile, !isBusy else { return }
         isBusy = true
         statusMessage = "Connessione al tunnel..."
 
         Task {
-            defer {
-                Task { @MainActor in self.isBusy = false }
-            }
+            defer { self.isBusy = false }
             do {
-                if session == nil {
-                    let path = pairingFileURL.path
-                    let ip = tunnelAddress
-                    let newSession = try await Task.detached(priority: .userInitiated) {
-                        try DVTLocationSession(pairingPath: path, tunnelIP: ip)
-                    }.value
-                    self.session = newSession
-                }
-
+                try await ensureSession()
                 guard let activeSession = self.session else { return }
                 try await Task.detached(priority: .userInitiated) {
                     try activeSession.setLocation(latitude: lat, longitude: lon)
@@ -112,83 +96,82 @@ class LocationManager: ObservableObject {
     }
 
     func updateLocation(lat: Double, lon: Double) {
-        statusMessage = "Invio coordinate..."
-        let path = pairingFileURL.path
-        let ip = tunnelAddress
+        guard hasPairingFile, !isBusy else { return }
+        isBusy = true
 
-        Task.detached(priority: .userInitiated) {
+        Task {
+            defer { self.isBusy = false }
             do {
-                try Self.executeSingleCommand(
-                    pairingPath: path,
-                    tunnelIP: ip,
-                    action: .set(latitude: lat, longitude: lon)
-                )
-                await MainActor.run {
-                    self.isSimulating = true
-                    self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                    self.statusMessage = "GPS attivo: \(String(format: "%.5f, %.5f", lat, lon))"
-                }
+                try await ensureSession()
+                guard let activeSession = self.session else { return }
+                try await Task.detached(priority: .userInitiated) {
+                    try activeSession.setLocation(latitude: lat, longitude: lon)
+                }.value
+
+                self.isSimulating = true
+                self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
             } catch {
-                await MainActor.run {
-                    self.statusMessage = error.localizedDescription
-                }
+                self.session?.close()
+                self.session = nil
+                self.isSimulating = false
+                self.statusMessage = error.localizedDescription
             }
         }
     }
 
-    // MARK: - Camminata / Percorso Interpolato
     func startRouteWalk(coordinates: [CLLocationCoordinate2D], speedMetersPerSecond: Double) {
-        guard hasPairingFile else {
-            statusMessage = "Importa prima il file di pairing!"
-            return
-        }
-        guard coordinates.count >= 2 else {
-            statusMessage = "Seleziona due punti validi per il percorso."
-            return
-        }
-
+        guard hasPairingFile, !isBusy, coordinates.count >= 2 else { return }
         stopRouteWalk()
-        isWalkingRoute = true
-        isSimulating = true
-        statusMessage = "Avvio percorso in corso..."
+        isBusy = true
+        statusMessage = "Avvio percorso..."
 
-        let path = pairingFileURL.path
-        let ip = tunnelAddress
-
-        walkTask = Task.detached(priority: .userInitiated) {
+        Task {
             do {
-                // Genera i punti intermedi ogni 1 secondo in base alla velocità scelta
-                let interpolatedPoints = Self.interpolateRoute(coordinates: coordinates, stepMeters: speedMetersPerSecond)
-                
-                // Apri una sessione persistente verso il tunnel
-                let session = try DVTLocationSession(pairingPath: path, tunnelIP: ip)
-                defer { session.close() }
+                try await ensureSession()
+                self.isBusy = false
+                self.isSimulating = true
+                self.isWalkingRoute = true
 
-                for (index, point) in interpolatedPoints.enumerated() {
-                    if Task.isCancelled { break }
-                    
-                    try session.setLocation(latitude: point.latitude, longitude: point.longitude)
-                    
-                    await MainActor.run {
-                        self.currentSimulatedCoordinate = point
-                        let progress = Int((Double(index + 1) / Double(interpolatedPoints.count)) * 100)
-                        self.statusMessage = "Percorso: \(progress)% (\(String(format: "%.5f, %.5f", point.latitude, point.longitude)))"
+                walkTask = Task {
+                    var index = 0
+                    while !Task.isCancelled && index < coordinates.count {
+                        let coord = coordinates[index]
+                        guard let activeSession = self.session else { break }
+
+                        do {
+                            try await Task.detached(priority: .userInitiated) {
+                                try activeSession.setLocation(latitude: coord.latitude, longitude: coord.longitude)
+                            }.value
+                            self.currentSimulatedCoordinate = coord
+                            self.statusMessage = String(format: "In cammino: %.5f, %.5f", coord.latitude, coord.longitude)
+                        } catch {
+                            self.statusMessage = error.localizedDescription
+                            break
+                        }
+
+                        if index + 1 < coordinates.count {
+                            let next = coordinates[index + 1]
+                            let loc1 = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+                            let loc2 = CLLocation(latitude: next.latitude, longitude: next.longitude)
+                            let dist = loc1.distance(from: loc2)
+                            let delaySeconds = max(0.25, dist / max(speedMetersPerSecond, 0.5))
+                            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                        }
+                        index += 1
                     }
-                    
-                    try await Task.sleep(nanoseconds: 1_000_000_000) // 1 secondo
-                }
-
-                await MainActor.run {
                     self.isWalkingRoute = false
                     if !Task.isCancelled {
-                        self.statusMessage = "Destinazione raggiunta!"
+                        self.statusMessage = "Percorso completato."
                     }
                 }
             } catch {
-                await MainActor.run {
-                    self.isWalkingRoute = false
-                    self.statusMessage = error.localizedDescription
-                }
+                self.isBusy = false
+                self.session?.close()
+                self.session = nil
+                self.isSimulating = false
+                self.isWalkingRoute = false
+                self.statusMessage = error.localizedDescription
             }
         }
     }
@@ -201,75 +184,37 @@ class LocationManager: ObservableObject {
 
     func stopSimulation() {
         stopRouteWalk()
-        statusMessage = "Ripristino GPS reale..."
+        guard !isBusy else { return }
+        isBusy = true
+
+        Task {
+            defer { self.isBusy = false }
+            if let activeSession = self.session {
+                try? await Task.detached(priority: .userInitiated) {
+                    try activeSession.clearLocation()
+                }.value
+                activeSession.close()
+                self.session = nil
+            }
+            self.isSimulating = false
+            self.currentSimulatedCoordinate = nil
+            self.statusMessage = "Simulazione GPS fermata."
+        }
+    }
+
+    private func ensureSession() async throws {
+        if session != nil { return }
         let path = pairingFileURL.path
         let ip = tunnelAddress
-
-        Task.detached(priority: .userInitiated) {
-            do {
-                try Self.executeSingleCommand(
-                    pairingPath: path,
-                    tunnelIP: ip,
-                    action: .clear
-                )
-                await MainActor.run {
-                    self.isSimulating = false
-                    self.currentSimulatedCoordinate = nil
-                    self.statusMessage = "Posizione reale ripristinata."
-                }
-            } catch {
-                await MainActor.run {
-                    self.statusMessage = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    // MARK: - Interpolazione Geografica (Haversine)
-    nonisolated private static func interpolateRoute(coordinates: [CLLocationCoordinate2D], stepMeters: Double) -> [CLLocationCoordinate2D] {
-        var result: [CLLocationCoordinate2D] = []
-        guard let first = coordinates.first else { return result }
-        result.append(first)
-
-        for i in 0..<(coordinates.count - 1) {
-            let start = CLLocation(latitude: coordinates[i].latitude, longitude: coordinates[i].longitude)
-            let end = CLLocation(latitude: coordinates[i + 1].latitude, longitude: coordinates[i + 1].longitude)
-            let distance = start.distance(from: end)
-            
-            guard distance > 0 else { continue }
-            let steps = max(1, Int(distance / stepMeters))
-            
-            for step in 1...steps {
-                let fraction = Double(step) / Double(steps)
-                let lat = coordinates[i].latitude + (coordinates[i + 1].latitude - coordinates[i].latitude) * fraction
-                let lon = coordinates[i].longitude + (coordinates[i + 1].longitude - coordinates[i].longitude) * fraction
-                result.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
-            }
-        }
-        return result
-    }
-
-    // MARK: - Wrapper Singolo Comando
-    private enum GPSAction {
-        case set(latitude: Double, longitude: Double)
-        case clear
-    }
-
-    nonisolated private static func executeSingleCommand(pairingPath: String, tunnelIP: String, action: GPSAction) throws {
-        let session = try DVTLocationSession(pairingPath: pairingPath, tunnelIP: tunnelIP)
-        defer { session.close() }
-        
-        switch action {
-        case .set(let lat, let lon):
-            try session.setLocation(latitude: lat, longitude: lon)
-        case .clear:
-            try session.clearLocation()
-        }
+        let newSession = try await Task.detached(priority: .userInitiated) {
+            try DVTLocationSession(pairingPath: path, tunnelIP: ip)
+        }.value
+        self.session = newSession
     }
 }
 
 // MARK: - Sessione Persistente C-FFI (IDeviceSwift)
-private final class DVTLocationSession {
+private final class DVTLocationSession: @unchecked Sendable {
     private var pairingFile: OpaquePointer?
     private var provider: OpaquePointer?
     private var proxyClient: OpaquePointer?
@@ -283,23 +228,40 @@ private final class DVTLocationSession {
             throw LocSPError.invalidPairingFile
         }
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(0).bigEndian
-        inet_pton(AF_INET, tunnelIP, &addr.sin_addr)
+        let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.1", "10.7.0.2", "10.7.0.0", "10.7.1.2", "127.0.0.1"])) as! [String]
+        var connectedProxy: OpaquePointer?
 
-        let provErr = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                idevice_tcp_provider_new(sockPtr, validPairing, "LocSP", &provider)
+        for ip in candidateIPs {
+            var currentProvider: OpaquePointer?
+            var currentProxy: OpaquePointer?
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(0).bigEndian
+            inet_pton(AF_INET, ip, &addr.sin_addr)
+
+            let provErr = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    idevice_tcp_provider_new(sockPtr, validPairing, "LocSP", &currentProvider)
+                }
+            }
+
+            guard provErr == nil, let validProvider = currentProvider else {
+                continue
+            }
+
+            if core_device_proxy_connect(validProvider, &currentProxy) == nil, let validProxy = currentProxy {
+                self.provider = validProvider
+                self.proxyClient = validProxy
+                connectedProxy = validProxy
+                break
+            } else {
+                idevice_provider_free(validProvider)
             }
         }
-        guard provErr == nil, let validProvider = provider else {
-            close()
-            throw LocSPError.providerFailed
-        }
 
-        guard core_device_proxy_connect(validProvider, &proxyClient) == nil, let validProxy = proxyClient else {
+        guard let validProxy = connectedProxy else {
             close()
             throw LocSPError.proxyConnectionFailed
         }
