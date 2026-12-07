@@ -66,15 +66,16 @@ jobs:
           PY311="$(command -v python3.11 || echo /usr/local/bin/python3.11)"
           "$PY311" -m pip install --upgrade pip
 
-          # 1. Installa pymobiledevice3 CON tutte le sue dipendenze transitive
+          # 1. Installa pymobiledevice3 con tutte le sue dipendenze (usando wheel binari per evitare lunghe compilazioni)
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --prefer-binary \
             pymobiledevice3
 
           # 2. Rimuove eventuali binari .so/.dylib compilati per macOS (darwin/x86_64)
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -type f \( -name "*.so" -o -name "*.dylib" \) -delete
 
-          # 3. Installa i wheel binari nativi per iOS arm64 (cryptography, cffi, ecc.)
+          # 3. Installa i wheel binari nativi per iOS arm64 dal repository BeeWare
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --upgrade \
@@ -86,9 +87,8 @@ jobs:
             --abi cp311 \
             cryptography cffi pycparser || true
 
-          # 4. Verifica automatica in CI che tutti gli import di gps_bridge.py esistano
+          # 4. Verifica automatica in CI degli import reali di gps_bridge.py
           PYTHONPATH="$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" "$PY311" -c "
-          import bytestruct, construct, asn1, plumbum, pygnuutils, gpxpy, zeroconf, ifaddr, bpylist2, srp, opack2
           import pymobiledevice3.lockdown
           import pymobiledevice3.services.dvt.dvt_secure_socket_proxy
           import pymobiledevice3.services.dvt.instruments.location_simulation
