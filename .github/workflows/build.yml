@@ -48,7 +48,7 @@ jobs:
             fi
           fi
 
-          # Copia la stdlib python3.11 (incluso lib-dynload)
+          # Copia stdlib python3.11 + lib-dynload
           ENC_INIT=$(find /tmp/py_support -path "*/python3.11/encodings/__init__.py" | head -n 1)
           if [ -z "$ENC_INIT" ]; then
             echo "ERRORE: encodings/__init__.py non trovato!"
@@ -57,20 +57,27 @@ jobs:
           STDLIB_PATH=$(dirname "$(dirname "$ENC_INIT")")
           cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11"
 
-          # Assicura che lib-dynload sia presente (cercandolo ovunque nel slice arm64 device)
           DYNLOAD_SRC=$(find /tmp/py_support -type d -name "lib-dynload" | grep -v "simulator" | head -n 1)
           if [ -n "$DYNLOAD_SRC" ]; then
             mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11/lib-dynload"
             cp -R "$DYNLOAD_SRC/"* "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11/lib-dynload/"
           fi
-          echo "File in lib-dynload:"
-          ls -la "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11/lib-dynload" || true
 
           PY311="$(command -v python3.11 || echo /usr/local/bin/python3.11)"
           "$PY311" -m pip install --upgrade pip
 
+          # 1. Installa pymobiledevice3 CON tutte le sue dipendenze transitive
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            pymobiledevice3
+
+          # 2. Rimuove eventuali binari .so/.dylib compilati per macOS (darwin/x86_64)
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -type f \( -name "*.so" -o -name "*.dylib" \) -delete
+
+          # 3. Installa i wheel binari nativi per iOS arm64 (cryptography, cffi, ecc.)
+          "$PY311" -m pip install \
+            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --upgrade \
             --extra-index-url https://pypi.anaconda.org/beeware/simple \
             --only-binary=:all: \
             --platform ios_13_0_arm64_iphoneos \
@@ -79,13 +86,15 @@ jobs:
             --abi cp311 \
             cryptography cffi pycparser || true
 
-          "$PY311" -m pip install \
-            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
-            --no-deps \
-            pymobiledevice3 construct asn1 cryptography pykdebugparser \
-            qh3 aioquic pyimg4 remotezip developer_disk_image \
-            bpylist2 srp packaging requests urllib3 certifi charset-normalizer idna \
-            click coloredlogs humanfriendly tqdm hexdump opack2 wsproto h11
+          # 4. Verifica automatica in CI che tutti gli import di gps_bridge.py esistano
+          PYTHONPATH="$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" "$PY311" -c "
+          import bytestruct, construct, asn1, plumbum, pygnuutils, gpxpy, zeroconf, ifaddr, bpylist2, srp, opack2
+          import pymobiledevice3.lockdown
+          import pymobiledevice3.services.dvt.dvt_secure_socket_proxy
+          import pymobiledevice3.services.dvt.instruments.location_simulation
+          import pymobiledevice3.services.simulate_location
+          print('TUTTI I MODULI VERIFICATI CON SUCCESSO!')
+          "
 
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
@@ -115,9 +124,8 @@ jobs:
             FW_SRC=$(find "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework" -type d -name "Python.framework" | grep -v "simulator" | head -n 1)
             cp -R "$FW_SRC" Payload/LocSP.app/Frameworks/
           fi
-          # Copia tutti i .so nativi iOS anche in Frameworks/ così iOS/LiveContainer li firmano e autorizzano dlopen
+          # Copia tutti i .so nativi iOS anche in Frameworks/ per la firma LiveContainer/iOS
           find Payload/LocSP.app/PythonBundle -name "*.so" -exec cp {} Payload/LocSP.app/Frameworks/ \;
-          ls -la Payload/LocSP.app/Frameworks/ | head -n 30
           zip -r LocSP-unsigned.ipa Payload
 
       - name: Upload IPA Artifact
