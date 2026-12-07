@@ -20,6 +20,7 @@ targets:
         PRODUCT_NAME: LocSP
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: "LocSP/LocSP-Bridging-Header.h"
         HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/LocSP/Vendor"
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/LocSP/Vendor"
