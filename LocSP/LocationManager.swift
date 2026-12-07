@@ -34,7 +34,12 @@ final class LocationManager: ObservableObject {
 
     private var session: DVTLocationSession?
     private var walkTask: Task<Void, Never>?
-    private let tunnelAddress = "10.7.0.2"
+    // LocalDevVPN: IP del tunnel (default 10.7.0.2, fallback automatico su 10.7.0.1).
+    // Modificabile da UserDefaults ("LocSP_TunnelIP") se hai cambiato la config nella VPN.
+    private var tunnelAddress: String {
+        let saved = UserDefaults.standard.string(forKey: "LocSP_TunnelIP") ?? ""
+        return saved.isEmpty ? "10.7.0.2" : saved
+    }
 
     private var pairingFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -265,11 +270,54 @@ private final class DVTLocationSession: @unchecked Sendable {
         UserDefaults.standard.synchronize()
     }
 
+    private static func ffiMessage(_ err: UnsafeMutablePointer<IdeviceFfiError>) -> String {
+        let msg = err.pointee.message.map { String(cString: $0) } ?? "errore sconosciuto"
+        idevice_error_free(err)
+        return msg
+    }
+
+    /// Ripete a mano i passi di CoreDeviceProxy::connect per capire dove fallisce:
+    /// connect (TCP + lockdownd) -> start_session (pairing/TLS) -> start_service (DDI/Developer Mode).
+    private static func diagnoseLockdown(provider: OpaquePointer, pairingPath: String) -> String {
+        var lock: OpaquePointer?
+        if let e = lockdownd_connect(provider, &lock) {
+            return "1 connect KO: " + ffiMessage(e)
+        }
+        defer { if let lock { lockdownd_client_free(lock) } }
+        guard let lockClient = lock else { return "1 connect KO: client nullo" }
+
+        var pairing: OpaquePointer?
+        let readErr = pairingPath.withCString { idevice_pairing_file_read($0, &pairing) }
+        guard readErr == nil, let pf = pairing else {
+            if let readErr { idevice_error_free(readErr) }
+            return "pairing file illeggibile"
+        }
+        defer { idevice_pairing_file_free(pf) }
+
+        if let e = lockdownd_start_session(lockClient, pf) {
+            return "1 connect OK, 2 start_session KO (pairing/TLS): " + ffiMessage(e)
+        }
+
+        var svcPort: UInt16 = 0
+        var ssl = false
+        let svcErr = "com.apple.internal.devicecompute.CoreDeviceProxy".withCString {
+            lockdownd_start_service(lockClient, $0, &svcPort, &ssl)
+        }
+        if let e = svcErr {
+            return "connect OK, session OK, 3 start_service KO (DDI/Developer Mode?): " + ffiMessage(e)
+        }
+        return "connect, session e start_service OK (porta \(svcPort)); fallisce dopo, sul servizio"
+    }
+
     init(pairingPath: String, tunnelIP: String) throws {
-        let candidateEndpoints: [(String, UInt16)] = [
-            (tunnelIP, 62078),
-            ("10.7.0.2", 49152)
-        ]
+        // core_device_proxy_connect parla con lockdownd (62078) e da lì ottiene la porta
+        // del servizio CoreDeviceProxy: 49152 (porta RSD) non va usata come endpoint iniziale.
+        // Prova l'IP configurato e poi gli altri due della VPN (10.7.0.1 / 10.7.0.2).
+        var candidateIPs = [tunnelIP]
+        for extra in ["10.7.0.1", "10.7.0.2"] where !candidateIPs.contains(extra) {
+            candidateIPs.append(extra)
+        }
+        let candidateEndpoints: [(String, UInt16)] = candidateIPs.map { ($0, 62078) }
         var connectedProxy: OpaquePointer?
         var errors: [String] = []
 
@@ -328,6 +376,8 @@ private final class DVTLocationSession: @unchecked Sendable {
                     }
                     idevice_error_free(proxyErr)
                 }
+                // Diagnostica: dice in quale fase di lockdownd si rompe la connessione.
+                errors.append("\(ip) diag: " + Self.diagnoseLockdown(provider: validProvider, pairingPath: pairingPath))
                 idevice_provider_free(validProvider)
             }
         }

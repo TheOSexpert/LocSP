@@ -40,6 +40,12 @@ void rsd_handshake_free(RsdHandshakeHandle *handshake);
 IdeviceFfiError *remote_server_connect_rsd(AdapterHandle *adapter, RsdHandshakeHandle *handshake, RemoteServerHandle **client);
 void remote_server_free(RemoteServerHandle *client);
 
+typedef struct LockdowndClientHandle LockdowndClientHandle;
+IdeviceFfiError *lockdownd_connect(IdeviceProviderHandle *provider, LockdowndClientHandle **client);
+IdeviceFfiError *lockdownd_start_session(LockdowndClientHandle *client, IdevicePairingFile *pairing_file);
+IdeviceFfiError *lockdownd_start_service(LockdowndClientHandle *client, const char *identifier, uint16_t *port, bool *ssl);
+void lockdownd_client_free(LockdowndClientHandle *client);
+
 IdeviceFfiError *location_simulation_new(RemoteServerHandle *server, LocationSimulationHandle **client);
 void location_simulation_free(LocationSimulationHandle *client);
 
