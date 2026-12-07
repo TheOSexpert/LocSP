@@ -24,6 +24,9 @@ for _missing_mod in ("_posixsubprocess", "termios", "pty", "resource"):
             sys.modules[_missing_mod] = _stub
 
 # 3. Stub per pacchetti C desktop di pymobiledevice3 non necessari su tunnel TCP iOS
+class _DummyException(Exception):
+    pass
+
 def _register_stub_module(name: str, attrs: dict = None):
     if name in sys.modules:
         return
@@ -42,9 +45,18 @@ _register_stub_module("psutil", {
 })
 _register_stub_module("psutil._psutil_osx")
 _register_stub_module("psutil._psutil_posix")
-_register_stub_module("sslpsk_pmd3")
-_register_stub_module("pylzss")
-_register_stub_module("backports.zstd")
+_register_stub_module("sslpsk_pmd3", {"wrap_socket": lambda *a, **kw: a[0] if a else None})
+_register_stub_module("pylzss", {"decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
+_register_stub_module("backports")
+_register_stub_module("backports.zstd", {
+    "ZstdError": _DummyException,
+    "ZstdCompressor": object,
+    "ZstdDecompressor": object,
+    "compress": lambda data, *a, **kw: data,
+    "decompress": lambda data, *a, **kw: data,
+})
+_register_stub_module("qh3")
+_register_stub_module("qh3._hazmat", {"Error": _DummyException})
 
 _active_lockdown = None
 _active_dvt = None
