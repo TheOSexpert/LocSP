@@ -1,9 +1,16 @@
 import importlib
 import os
 import pkgutil
+import platform
 import plistlib
 import sys
 import traceback
+
+# Su iOS sys.platform vale 'ios' e pymobiledevice3 solleva OSNotSupportedError
+# quando istanzia Usbmux/LockdownClient. Lo mascheriamo come 'darwin' (macOS).
+if sys.platform == "ios":
+    sys.platform = "darwin"
+platform.system = lambda: "Darwin"
 
 _active_lockdown = None
 _active_dvt = None
@@ -28,7 +35,6 @@ def _close_all():
 
 def _find_class_in_pmd3(class_name: str):
     import pymobiledevice3
-    # Percorsi noti più rapidi
     candidates = [
         "pymobiledevice3.dvt.dvt_secure_socket_proxy",
         "pymobiledevice3.dvt.instruments.location_simulation",
@@ -47,7 +53,6 @@ def _find_class_in_pmd3(class_name: str):
         except Exception:
             pass
 
-    # Ricerca dinamica nell'intero pacchetto pymobiledevice3
     for _, mod_name, _ in pkgutil.walk_packages(pymobiledevice3.__path__, "pymobiledevice3."):
         if any(k in mod_name for k in ("dvt", "location", "remote_server", "simulate")):
             try:
