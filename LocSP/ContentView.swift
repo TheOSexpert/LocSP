@@ -100,14 +100,11 @@ struct ContentView: View {
             }
         }
         .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.data, .propertyList, .item],
+            isPresented: $showingFileImporter,
+            allowedContentTypes: [.item],
             allowsMultipleSelection: false
         ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                manager.savePairingFile(from: url)
-            }
-        }
+        
         .onChange(of: mode) { _, newMode in
             if newMode == .routeWalk {
                 calculateRoute()
