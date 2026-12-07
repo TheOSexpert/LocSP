@@ -6,10 +6,32 @@ import pkgutil
 import platform
 import plistlib
 import sys
+import sysconfig
 import traceback
 import types
 
-# 1. Maschera iOS come macOS ('darwin') per evitare OSNotSupportedError
+# 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
+#    e registra l'alias _sysconfigdata__darwin_<multiarch> -> _sysconfigdata__ios_<multiarch>
+_orig_platform = sys.platform
+_multiarch = getattr(sys.implementation, "_multiarch", "arm64-iphoneos")
+_abiflags = getattr(sys, "abiflags", "")
+_real_sysconfig_name = f"_sysconfigdata_{_abiflags}_{_orig_platform}_{_multiarch}"
+_darwin_sysconfig_name = f"_sysconfigdata_{_abiflags}_darwin_{_multiarch}"
+
+try:
+    sysconfig.get_config_vars()
+except Exception:
+    pass
+
+try:
+    _real_sc_mod = importlib.import_module(_real_sysconfig_name)
+    sys.modules[_darwin_sysconfig_name] = _real_sc_mod
+except Exception:
+    _fallback_sc = types.ModuleType(_darwin_sysconfig_name)
+    _fallback_sc.build_time_vars = {}
+    sys.modules[_darwin_sysconfig_name] = _fallback_sc
+
+# 2. Maschera iOS come macOS ('darwin') per evitare OSNotSupportedError in pymobiledevice3
 if sys.platform == "ios":
     sys.platform = "darwin"
 platform.system = lambda: "Darwin"
@@ -36,7 +58,7 @@ def _register_stub(name: str, attrs: dict = None):
     sys.modules[name] = _make_dummy_module(name, attrs)
 
 
-# 2. Stub per moduli della standard library POSIX/macOS assenti o vietati su iOS
+# 3. Stub per moduli della standard library POSIX/macOS assenti o vietati su iOS
 for _std_mod in (
     "_posixsubprocess",
     "_scproxy",
@@ -73,7 +95,7 @@ for _std_mod in (
                 attrs["getgrnam"] = lambda name: ("mobile", "x", 501, [])
             _register_stub(_std_mod, attrs)
 
-# 3. Stub per pacchetti C desktop rimossi dal bundle iOS (con __version__ stringa per requests/pydantic)
+# 4. Stub per pacchetti C desktop rimossi dal bundle iOS
 _register_stub("psutil", {
     "__version__": "5.9.8",
     "Process": lambda *a, **kw: None,
@@ -111,7 +133,7 @@ _register_stub("chardet", {
 _register_stub("wcwidth", {"__version__": "0.2.13", "wcwidth": lambda c: 1, "wcswidth": lambda s: len(s)})
 
 
-# 4. Catch-all import hook per eventuali sottomoduli C opzionali non critici
+# 5. Catch-all import hook sicuro per sottomoduli C opzionali non critici
 class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     _BLOCKED_PREFIXES = (
         "PIL.",
@@ -125,6 +147,8 @@ class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loade
     )
 
     def find_spec(self, fullname, path, target=None):
+        if fullname.endswith(".__version__"):
+            return None
         if fullname.startswith(self._BLOCKED_PREFIXES):
             return importlib.machinery.ModuleSpec(fullname, self)
         return None
@@ -240,6 +264,16 @@ def _ensure_connected(pairing_path: str):
     raise RuntimeError(last_err or "Impossibile connettersi a LocalDevVPN")
 
 
+def _format_error(e: Exception) -> str:
+    tb_lines = [
+        line.strip()
+        for line in traceback.format_exc().strip().splitlines()
+        if line.strip() and not set(line.strip()).issubset({"^", "~"})
+    ]
+    hint = tb_lines[-2] if len(tb_lines) >= 2 else ""
+    return f"ERR: {type(e).__name__}: {e} ({hint})" if hint else f"ERR: {type(e).__name__}: {e}"
+
+
 def set_location(pairing_path: str, lat: float, lon: float) -> str:
     try:
         _ensure_connected(pairing_path)
@@ -252,9 +286,7 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
         return "ERR: Nessuna sessione attiva"
     except Exception as e:
         _close_all()
-        tb = traceback.format_exc().strip().splitlines()
-        hint = tb[-2].strip() if len(tb) >= 2 else ""
-        return f"ERR: {type(e).__name__}: {e} ({hint})"
+        return _format_error(e)
 
 
 def clear_location() -> str:
@@ -267,4 +299,4 @@ def clear_location() -> str:
         return "OK"
     except Exception as e:
         _close_all()
-        return f"ERR: {type(e).__name__}: {e}"
+        return _format_error(e)
