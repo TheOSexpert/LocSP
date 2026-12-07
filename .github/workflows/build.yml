@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: build-locsp-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15-intel
@@ -13,30 +17,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen & Python 3.11
+      - name: Install XcodeGen
         run: |
-          brew install xcodegen python@3.11
+          brew install xcodegen
 
       - name: Setup BeeWare Python.xcframework & pymobiledevice3
         run: |
           mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"
           mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages"
 
-          # Scarica Python.xcframework precompilato per iOS arm64 (BeeWare)
           curl -L "https://github.com/beeware/Python-Apple-support/releases/download/3.11-b11/Python-3.11-iOS-support.b11.tar.gz" -o /tmp/python-ios.tar.gz
           mkdir -p /tmp/py_support
           tar -xzf /tmp/python-ios.tar.gz -C /tmp/py_support
 
-          # Copia Python.xcframework
           XC_PATH=$(find /tmp/py_support -maxdepth 3 -name "Python.xcframework" | head -n 1)
           cp -R "$XC_PATH" "$GITHUB_WORKSPACE/LocSP/Vendor/"
 
-          # Copia la standard library python3.11 (indipendentemente dal nome della sottocartella slice)
           STDLIB_PATH=$(find /tmp/py_support -type d -name "python3.11" | grep -v "Headers" | head -n 1)
           cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/"
 
-          # Installa pymobiledevice3 e dipendenze nel bundle dell'app
-          /opt/homebrew/bin/python3.11 -m pip install \
+          PY311="$(command -v python3.11 || echo /usr/local/bin/python3.11)"
+          "$PY311" -m pip install --upgrade pip
+
+          "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --only-binary=:all: \
             --platform ios_17_0_arm64_iphoneos \
@@ -45,7 +48,7 @@ jobs:
             --abi cp311 \
             cryptography cffi pycparser || true
 
-          /opt/homebrew/bin/python3.11 -m pip install \
+          "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --no-deps \
             pymobiledevice3 construct asn1 cryptography pykdebugparser \
@@ -53,7 +56,6 @@ jobs:
             bpylist2 srp packaging requests urllib3 certifi charset-normalizer idna \
             click coloredlogs humanfriendly tqdm hexdump opack2 wsproto h11
 
-          # Rimuove file inutili (.pyc / test) per mantenere leggera l'IPA
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
 
