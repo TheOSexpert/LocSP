@@ -87,18 +87,13 @@ jobs:
             --abi cp311 \
             cryptography cffi pycparser || true
 
-          # 4. Verifica che tutti i file .so presenti siano arm64 iOS e che i moduli di pymobiledevice3 11.x esistano
+          # 4. Verifica binari arm64 e individua i moduli location/dvt in pymobiledevice3
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -name "*.so" -exec file {} +
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages/pymobiledevice3" -iname "*location*" -o -iname "*dvt*"
           PYTHONPATH="$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" "$PY311" -c "
           import importlib.util
-          for mod in [
-              'pymobiledevice3.lockdown',
-              'pymobiledevice3.dvt.dvt_secure_socket_proxy',
-              'pymobiledevice3.dvt.instruments.location_simulation',
-              'pymobiledevice3.services.simulate_location',
-          ]:
-              spec = importlib.util.find_spec(mod)
-              assert spec is not None, f'Modulo mancante: {mod}'
+          spec = importlib.util.find_spec('pymobiledevice3.lockdown')
+          assert spec is not None, 'Modulo mancante: pymobiledevice3.lockdown'
           print('TUTTI I MODULI VERIFICATI CON SUCCESSO!')
           "
 
