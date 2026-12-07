@@ -223,12 +223,13 @@ final class PythonGPSBridge: @unchecked Sendable {
 
         let pythonBundle = "\(resourcePath)/PythonBundle"
         let stdlib = "\(pythonBundle)/python3.11"
+        let libDynload = "\(stdlib)/lib-dynload"
         let sitePackages = "\(pythonBundle)/site-packages"
         let fm = FileManager.default
 
-        guard fm.fileExists(atPath: stdlib) else {
-            let contents = (try? fm.contentsOfDirectory(atPath: pythonBundle))?.joined(separator: ",") ?? "mancante"
-            throw LocSPError.pythonInitFailed("Stdlib non trovata (\(contents))")
+        guard fm.fileExists(atPath: "\(stdlib)/encodings") else {
+            let sub = (try? fm.contentsOfDirectory(atPath: stdlib))?.prefix(8).joined(separator: ",") ?? "vuota"
+            throw LocSPError.pythonInitFailed("encodings mancante in python3.11 (\(sub))")
         }
 
         let tmpDir = NSTemporaryDirectory()
@@ -245,9 +246,9 @@ final class PythonGPSBridge: @unchecked Sendable {
         config.module_search_paths_set = 1
 
         config.home = pythonBundle.withCString { Py_DecodeLocale($0, nil) }
-        _ = stdlib.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
-        _ = sitePackages.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
-        _ = resourcePath.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
+        for path in [stdlib, libDynload, sitePackages, resourcePath] {
+            _ = path.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
+        }
 
         let status = Py_InitializeFromConfig(&config)
         PyConfig_Clear(&config)

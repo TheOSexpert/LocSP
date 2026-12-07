@@ -48,17 +48,20 @@ jobs:
             fi
           fi
 
-          STDLIB_PATH=$(find /tmp/py_support -type d -name "python3.11" | grep -v "Headers" | head -n 1)
-          if [ -z "$STDLIB_PATH" ]; then
-            echo "ERRORE: Standard library python3.11 non trovata!"
+          # Individua la directory python3.11 che contiene effettivamente encodings/__init__.py
+          ENC_INIT=$(find /tmp/py_support -path "*/python3.11/encodings/__init__.py" | head -n 1)
+          if [ -z "$ENC_INIT" ]; then
+            echo "ERRORE: encodings/__init__.py non trovato in /tmp/py_support!"
+            find /tmp/py_support -maxdepth 5
             exit 1
           fi
-          cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/"
+          STDLIB_PATH=$(dirname "$(dirname "$ENC_INIT")")
+          echo "Copia stdlib da: $STDLIB_PATH"
+          cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.11"
 
           PY311="$(command -v python3.11 || echo /usr/local/bin/python3.11)"
           "$PY311" -m pip install --upgrade pip
 
-          # Wheel binari iOS arm64 (BeeWare / PyPI mobile)
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --extra-index-url https://pypi.anaconda.org/beeware/simple \
@@ -72,7 +75,7 @@ jobs:
           "$PY311" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --no-deps \
-            pymobiledevice3 construct asn1 pykdebugparser \
+            pymobiledevice3 construct asn1 cryptography pykdebugparser \
             qh3 aioquic pyimg4 remotezip developer_disk_image \
             bpylist2 srp packaging requests urllib3 certifi charset-normalizer idna \
             click coloredlogs humanfriendly tqdm hexdump opack2 wsproto h11
