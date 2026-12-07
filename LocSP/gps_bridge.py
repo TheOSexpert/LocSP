@@ -23,6 +23,7 @@ def _make_dummy_module(name: str, attrs: dict = None) -> types.ModuleType:
     mod = types.ModuleType(name)
     mod.__path__ = []
     mod.__file__ = f"<ios-stub:{name}>"
+    mod.__version__ = "1.0.0"
     if attrs:
         for k, v in attrs.items():
             setattr(mod, k, v)
@@ -72,8 +73,9 @@ for _std_mod in (
                 attrs["getgrnam"] = lambda name: ("mobile", "x", 501, [])
             _register_stub(_std_mod, attrs)
 
-# 3. Stub per pacchetti C desktop rimossi dal bundle iOS (evita ImportError su _*.so mancanti)
+# 3. Stub per pacchetti C desktop rimossi dal bundle iOS (con __version__ stringa per requests/pydantic)
 _register_stub("psutil", {
+    "__version__": "5.9.8",
     "Process": lambda *a, **kw: None,
     "process_iter": lambda *a, **kw: [],
     "pid_exists": lambda *a, **kw: False,
@@ -81,30 +83,35 @@ _register_stub("psutil", {
 })
 _register_stub("psutil._psutil_osx")
 _register_stub("psutil._psutil_posix")
-_register_stub("sslpsk_pmd3", {"wrap_socket": lambda *a, **kw: a[0] if a else None})
-_register_stub("pylzss", {"decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
+_register_stub("sslpsk_pmd3", {"__version__": "1.2.2", "wrap_socket": lambda *a, **kw: a[0] if a else None})
+_register_stub("pylzss", {"__version__": "0.3.9", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
 _register_stub("backports")
 _register_stub("backports.zstd", {
+    "__version__": "1.8.1",
     "ZstdError": _DummyException,
     "ZstdCompressor": object,
     "ZstdDecompressor": object,
     "compress": lambda data, *a, **kw: data,
     "decompress": lambda data, *a, **kw: data,
 })
-_register_stub("qh3")
+_register_stub("qh3", {"__version__": "1.9.4"})
 _register_stub("qh3._hazmat", {"Error": _DummyException})
-_register_stub("PIL")
+_register_stub("PIL", {"__version__": "10.4.0"})
 _register_stub("PIL.Image", {"Image": object, "open": lambda *a, **kw: None})
-_register_stub("Crypto")
+_register_stub("Crypto", {"__version__": "3.20.0"})
 _register_stub("Crypto.Cipher")
 _register_stub("Crypto.Hash")
 _register_stub("Crypto.Util")
-_register_stub("pydantic_core", {"__version__": "2.0.0", "SchemaValidator": object, "ValidationError": _DummyException})
-_register_stub("chardet", {"detect": lambda b: {"encoding": "utf-8", "confidence": 1.0}})
-_register_stub("wcwidth", {"wcwidth": lambda c: 1, "wcswidth": lambda s: len(s)})
+_register_stub("pydantic_core", {"__version__": "2.20.0", "SchemaValidator": object, "ValidationError": _DummyException})
+_register_stub("chardet", {
+    "__version__": "5.2.0",
+    "VERSION": "5.2.0",
+    "detect": lambda b: {"encoding": "utf-8", "confidence": 1.0},
+})
+_register_stub("wcwidth", {"__version__": "0.2.13", "wcwidth": lambda c: 1, "wcswidth": lambda s: len(s)})
 
 
-# 4. Catch-all import hook per eventuali moduli C opzionali non critici (es. _rust, _c_ext, ecc.)
+# 4. Catch-all import hook per eventuali sottomoduli C opzionali non critici
 class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     _BLOCKED_PREFIXES = (
         "PIL.",
