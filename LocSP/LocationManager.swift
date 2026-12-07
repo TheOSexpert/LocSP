@@ -219,7 +219,6 @@ final class LocationManager: ObservableObject {
 
 // MARK: - Sessione Persistente C-FFI (IDeviceSwift)
 private final class DVTLocationSession: @unchecked Sendable {
-    private var pairingFile: OpaquePointer?
     private var provider: OpaquePointer?
     private var proxyClient: OpaquePointer?
     private var adapterStream: OpaquePointer?
@@ -233,21 +232,22 @@ private final class DVTLocationSession: @unchecked Sendable {
     }
 
     init(pairingPath: String, tunnelIP: String) throws {
-        Self.logStep("1. Read pairing")
-        let readErr = pairingPath.withCString { cPath in
-            idevice_pairing_file_read(cPath, &pairingFile)
-        }
-        guard readErr == nil, let validPairing = pairingFile else {
-            if let readErr { idevice_error_free(readErr) }
-            Self.logStep("")
-            throw LocSPError.invalidPairingFile
-        }
-
         let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.2", "10.7.0.1"])) as! [String]
         var connectedProxy: OpaquePointer?
         var lastRustError = "Nessun endpoint raggiungibile"
 
         for ip in candidateIPs {
+            Self.logStep("1. Read pairing for \(ip)")
+            var currentPairing: OpaquePointer?
+            let readErr = pairingPath.withCString { cPath in
+                idevice_pairing_file_read(cPath, &currentPairing)
+            }
+            guard readErr == nil, let validPairing = currentPairing else {
+                if let readErr { idevice_error_free(readErr) }
+                Self.logStep("")
+                throw LocSPError.invalidPairingFile
+            }
+
             Self.logStep("2. TCP \(ip):62078")
             var currentProvider: OpaquePointer?
             var currentProxy: OpaquePointer?
@@ -273,9 +273,11 @@ private final class DVTLocationSession: @unchecked Sendable {
                     }
                     idevice_error_free(provErr)
                 }
+                idevice_pairing_file_free(validPairing)
                 continue
             }
 
+            // idevice_tcp_provider_new ha preso ownership di validPairing: non liberarlo più
             Self.logStep("3. Proxy connect \(ip):62078")
             let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
             if proxyErr == nil, let validProxy = currentProxy {
@@ -384,6 +386,5 @@ private final class DVTLocationSession: @unchecked Sendable {
         if let adapterStream { adapter_free(adapterStream); self.adapterStream = nil }
         if let proxyClient { core_device_proxy_free(proxyClient); self.proxyClient = nil }
         if let provider { idevice_provider_free(provider); self.provider = nil }
-        if let pairingFile { idevice_pairing_file_free(pairingFile); self.pairingFile = nil }
     }
 }
