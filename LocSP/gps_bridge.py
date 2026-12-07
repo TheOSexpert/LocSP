@@ -5,12 +5,23 @@ import platform
 import plistlib
 import sys
 import traceback
+import types
 
-# Su iOS sys.platform vale 'ios' e pymobiledevice3 solleva OSNotSupportedError
-# quando istanzia Usbmux/LockdownClient. Lo mascheriamo come 'darwin' (macOS).
+# 1. Maschera iOS come macOS ('darwin') per evitare OSNotSupportedError
 if sys.platform == "ios":
     sys.platform = "darwin"
 platform.system = lambda: "Darwin"
+
+# 2. Stub per moduli POSIX/macOS vietati su iOS (es. _posixsubprocess importato da subprocess)
+for _missing_mod in ("_posixsubprocess", "termios", "pty", "resource"):
+    if _missing_mod not in sys.modules:
+        try:
+            __import__(_missing_mod)
+        except ImportError:
+            _stub = types.ModuleType(_missing_mod)
+            if _missing_mod == "_posixsubprocess":
+                _stub.fork_exec = lambda *a, **kw: (_ for _ in ()).throw(OSError("fork_exec non supportato su iOS"))
+            sys.modules[_missing_mod] = _stub
 
 _active_lockdown = None
 _active_dvt = None
