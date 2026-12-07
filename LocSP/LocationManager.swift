@@ -11,7 +11,7 @@ enum LocSPError: LocalizedError {
     case rsdHandshakeFailed
     case locationServiceFailed
     case commandFailed(String)
-    private var remoteServer: OpaquePointer?
+
 
     var errorDescription: String? {
         switch self {
