@@ -87,14 +87,14 @@ jobs:
             --abi cp311 \
             cryptography cffi pycparser || true
 
-          # 4. Verifica che tutti i file .so presenti siano effettivamente arm64 iOS e che i moduli pure-Python di pymobiledevice3 esistano
+          # 4. Verifica che tutti i file .so presenti siano arm64 iOS e che i moduli di pymobiledevice3 11.x esistano
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -name "*.so" -exec file {} +
           PYTHONPATH="$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" "$PY311" -c "
           import importlib.util
           for mod in [
               'pymobiledevice3.lockdown',
-              'pymobiledevice3.services.dvt.dvt_secure_socket_proxy',
-              'pymobiledevice3.services.dvt.instruments.location_simulation',
+              'pymobiledevice3.dvt.dvt_secure_socket_proxy',
+              'pymobiledevice3.dvt.instruments.location_simulation',
               'pymobiledevice3.services.simulate_location',
           ]:
               spec = importlib.util.find_spec(mod)
@@ -130,7 +130,6 @@ jobs:
             FW_SRC=$(find "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework" -type d -name "Python.framework" | grep -v "simulator" | head -n 1)
             cp -R "$FW_SRC" Payload/LocSP.app/Frameworks/
           fi
-          # Copia tutti i .so nativi iOS anche in Frameworks/ per la firma LiveContainer/iOS
           find Payload/LocSP.app/PythonBundle -name "*.so" -exec cp {} Payload/LocSP.app/Frameworks/ \;
           zip -r LocSP-unsigned.ipa Payload
 

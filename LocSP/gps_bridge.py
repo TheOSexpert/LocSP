@@ -24,6 +24,17 @@ def _close_all():
     _active_lockdown = None
 
 
+def _import_dvt_classes():
+    try:
+        from pymobiledevice3.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
+        from pymobiledevice3.dvt.instruments.location_simulation import LocationSimulation
+        return DvtSecureSocketProxyService, LocationSimulation
+    except ImportError:
+        from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
+        from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
+        return DvtSecureSocketProxyService, LocationSimulation
+
+
 def _ensure_connected(pairing_path: str):
     global _active_lockdown, _active_dvt, _active_loc_sim, _active_legacy_sim
 
@@ -31,9 +42,8 @@ def _ensure_connected(pairing_path: str):
         return
 
     from pymobiledevice3.lockdown import create_using_tcp
-    from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
-    from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
     from pymobiledevice3.services.simulate_location import DtSimulateLocation
+    DvtSecureSocketProxyService, LocationSimulation = _import_dvt_classes()
 
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
