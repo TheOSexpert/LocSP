@@ -244,7 +244,7 @@ final class PythonGPSBridge: @unchecked Sendable {
         config.use_environment = 0
         config.module_search_paths_set = 1
 
-        _ = pythonBundle.withCString { PyConfig_SetBytesString(&config, &config.home, $0) }
+        config.home = pythonBundle.withCString { Py_DecodeLocale($0, nil) }
         _ = stdlib.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
         _ = sitePackages.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
         _ = resourcePath.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
