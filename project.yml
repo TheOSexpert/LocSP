@@ -13,6 +13,7 @@ targets:
         excludes:
           - "Vendor/**"
           - "PythonBundle/**"
+          - "LocSP-Bridging-Header.h"
       - path: LocSP/PythonBundle
         type: folder
     dependencies:
@@ -32,5 +33,6 @@ targets:
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        SWIFT_OBJC_BRIDGING_HEADER: "LocSP/LocSP-Bridging-Header.h"
+        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)"
+        HEADER_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
         OTHER_LDFLAGS: "$(inherited) -lz -lbz2 -lsqlite3 -lffi -framework Security -framework SystemConfiguration"
