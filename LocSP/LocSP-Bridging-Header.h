@@ -24,7 +24,7 @@ void idevice_error_free(IdeviceFfiError *err);
 IdeviceFfiError *idevice_pairing_file_read(const char *path, IdevicePairingFile **pairing_file);
 void idevice_pairing_file_free(IdevicePairingFile *pairing_file);
 
-IdeviceFfiError *idevice_tcp_provider_new(const char *ip, IdevicePairingFile *pairing_file, const char *label, IdeviceProviderHandle **provider);
+IdeviceFfiError *idevice_tcp_provider_new(const char *ip, uint16_t port, IdevicePairingFile *pairing_file, const char *label, IdeviceProviderHandle **provider);
 void idevice_provider_free(IdeviceProviderHandle *provider);
 
 IdeviceFfiError *core_device_proxy_connect(IdeviceProviderHandle *provider, CoreDeviceProxyHandle **client);
