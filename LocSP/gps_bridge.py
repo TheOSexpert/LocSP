@@ -1,4 +1,6 @@
+import importlib
 import os
+import pkgutil
 import plistlib
 import sys
 import traceback
@@ -24,15 +26,37 @@ def _close_all():
     _active_lockdown = None
 
 
-def _import_dvt_classes():
-    try:
-        from pymobiledevice3.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
-        from pymobiledevice3.dvt.instruments.location_simulation import LocationSimulation
-        return DvtSecureSocketProxyService, LocationSimulation
-    except ImportError:
-        from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
-        from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
-        return DvtSecureSocketProxyService, LocationSimulation
+def _find_class_in_pmd3(class_name: str):
+    import pymobiledevice3
+    # Percorsi noti più rapidi
+    candidates = [
+        "pymobiledevice3.dvt.dvt_secure_socket_proxy",
+        "pymobiledevice3.dvt.instruments.location_simulation",
+        "pymobiledevice3.services.dvt.dvt_secure_socket_proxy",
+        "pymobiledevice3.services.dvt.instruments.location_simulation",
+        "pymobiledevice3.services.dvt.instruments.dvt_provider",
+        "pymobiledevice3.services.dvt.remote_server",
+        "pymobiledevice3.services.remote_server",
+        "pymobiledevice3.services.simulate_location",
+    ]
+    for mod_name in candidates:
+        try:
+            mod = importlib.import_module(mod_name)
+            if hasattr(mod, class_name):
+                return getattr(mod, class_name)
+        except Exception:
+            pass
+
+    # Ricerca dinamica nell'intero pacchetto pymobiledevice3
+    for _, mod_name, _ in pkgutil.walk_packages(pymobiledevice3.__path__, "pymobiledevice3."):
+        if any(k in mod_name for k in ("dvt", "location", "remote_server", "simulate")):
+            try:
+                mod = importlib.import_module(mod_name)
+                if hasattr(mod, class_name):
+                    return getattr(mod, class_name)
+            except Exception:
+                pass
+    return None
 
 
 def _ensure_connected(pairing_path: str):
@@ -42,8 +66,10 @@ def _ensure_connected(pairing_path: str):
         return
 
     from pymobiledevice3.lockdown import create_using_tcp
-    from pymobiledevice3.services.simulate_location import DtSimulateLocation
-    DvtSecureSocketProxyService, LocationSimulation = _import_dvt_classes()
+
+    DvtSecureSocketProxyService = _find_class_in_pmd3("DvtSecureSocketProxyService") or _find_class_in_pmd3("RemoteServer")
+    LocationSimulation = _find_class_in_pmd3("LocationSimulation")
+    DtSimulateLocation = _find_class_in_pmd3("DtSimulateLocation")
 
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
@@ -54,22 +80,25 @@ def _ensure_connected(pairing_path: str):
             lockdown = create_using_tcp(hostname=ip, pair_record=pair_record)
             _active_lockdown = lockdown
 
-            try:
-                dvt = DvtSecureSocketProxyService(lockdown=lockdown)
-                dvt.perform_handshake()
-                loc_sim = LocationSimulation(dvt)
-                _active_dvt = dvt
-                _active_loc_sim = loc_sim
-                return
-            except Exception as dvt_err:
-                last_err = f"{ip} DVT: {dvt_err}"
+            if DvtSecureSocketProxyService is not None and LocationSimulation is not None:
+                try:
+                    dvt = DvtSecureSocketProxyService(lockdown=lockdown)
+                    if hasattr(dvt, "perform_handshake"):
+                        dvt.perform_handshake()
+                    loc_sim = LocationSimulation(dvt)
+                    _active_dvt = dvt
+                    _active_loc_sim = loc_sim
+                    return
+                except Exception as dvt_err:
+                    last_err = f"{ip} DVT: {dvt_err}"
 
-            try:
-                leg = DtSimulateLocation(lockdown=lockdown)
-                _active_legacy_sim = leg
-                return
-            except Exception as leg_err:
-                last_err = f"{ip} Legacy: {leg_err}"
+            if DtSimulateLocation is not None:
+                try:
+                    leg = DtSimulateLocation(lockdown=lockdown)
+                    _active_legacy_sim = leg
+                    return
+                except Exception as leg_err:
+                    last_err = f"{ip} Legacy: {leg_err}"
 
         except Exception as e:
             last_err = f"{ip}: {e}"
