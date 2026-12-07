@@ -5,8 +5,6 @@ import Network
 
 enum LocSPError: LocalizedError {
     case invalidPairingFile
-    case proxyConnectionFailed
-    case rsdHandshakeFailed
     case locationServiceFailed
     case commandFailed(String)
 
@@ -14,12 +12,8 @@ enum LocSPError: LocalizedError {
         switch self {
         case .invalidPairingFile:
             return "File di pairing non valido o illeggibile."
-        case .proxyConnectionFailed:
-            return "Connessione al tunnel fallita. Controlla LocalDevVPN e Wi-Fi!"
-        case .rsdHandshakeFailed:
-            return "Handshake RSD fallito."
         case .locationServiceFailed:
-            return "Servizio LocationSimulation non raggiungibile (monta DDI)."
+            return "Servizio LocationSimulation non raggiungibile (verifica DDI / Developer Mode)."
         case .commandFailed(let msg):
             return "Errore comando GPS: \(msg)"
         }
@@ -35,7 +29,7 @@ final class LocationManager: ObservableObject {
     @Published var currentSimulatedCoordinate: CLLocationCoordinate2D?
     @Published var statusMessage = ""
 
-    private var session: DVTLocationSession?
+    private var session: LockdownLocationSession?
     private var walkTask: Task<Void, Never>?
     private let tunnelAddress = "10.7.0.2"
 
@@ -77,7 +71,7 @@ final class LocationManager: ObservableObject {
     func startSimulation(lat: Double, lon: Double) {
         guard hasPairingFile, !isBusy else { return }
         isBusy = true
-        statusMessage = "Connessione al tunnel..."
+        statusMessage = "Connessione a lockdownd..."
 
         Task {
             defer { self.isBusy = false }
@@ -207,8 +201,8 @@ final class LocationManager: ObservableObject {
         }
     }
 
-    private func warmUpLocalNetwork(host: String, port: UInt16) async -> String? {
-        await withCheckedContinuation { continuation in
+    private func warmUpLocalNetwork(host: String, port: UInt16) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let endpoint = NWEndpoint.hostPort(
                 host: NWEndpoint.Host(host),
                 port: NWEndpoint.Port(rawValue: port)!
@@ -219,53 +213,45 @@ final class LocationManager: ObservableObject {
             let queue = DispatchQueue(label: "locsp.nw.warmup")
             var resumed = false
 
-            let finish: (String?) -> Void = { errMsg in
+            let finish = {
                 guard !resumed else { return }
                 resumed = true
                 conn.cancel()
-                continuation.resume(returning: errMsg)
+                continuation.resume()
             }
 
             conn.stateUpdateHandler = { state in
                 switch state {
-                case .ready:
-                    finish(nil)
-                case .failed(let err):
-                    finish("NW \(host): \(err.localizedDescription)")
-                case .waiting(let err):
-                    finish("NW wait \(host): \(err.localizedDescription)")
+                case .ready, .failed, .waiting:
+                    finish()
                 default:
                     break
                 }
             }
 
             conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 2.0) {
-                finish(nil)
+            queue.asyncAfter(deadline: .now() + 1.5) {
+                finish()
             }
         }
     }
 
     private func ensureSession() async throws {
         if session != nil { return }
-        _ = await warmUpLocalNetwork(host: "10.7.0.2", port: 62078)
+        await warmUpLocalNetwork(host: tunnelAddress, port: 62078)
         let path = pairingFileURL.path
         let ip = tunnelAddress
         let newSession = try await Task.detached(priority: .userInitiated) {
-            try DVTLocationSession(pairingPath: path, tunnelIP: ip)
+            try LockdownLocationSession(pairingPath: path, tunnelIP: ip)
         }.value
         self.session = newSession
     }
 }
 
-// MARK: - Sessione Persistente C-FFI (IDeviceSwift)
-private final class DVTLocationSession: @unchecked Sendable {
+// MARK: - Sessione Lockdown LocationSimulation C-FFI
+private final class LockdownLocationSession: @unchecked Sendable {
     private var provider: OpaquePointer?
-    private var proxyClient: OpaquePointer?
-    private var adapterStream: OpaquePointer?
-    private var rsdHandshake: OpaquePointer?
-    private var remoteServer: OpaquePointer?
-    private var locClient: OpaquePointer?
+    private var locService: OpaquePointer?
 
     private static func logStep(_ step: String) {
         UserDefaults.standard.set(step, forKey: "LocSP_LastStep")
@@ -274,7 +260,7 @@ private final class DVTLocationSession: @unchecked Sendable {
 
     init(pairingPath: String, tunnelIP: String) throws {
         let candidateIPs = Array(NSOrderedSet(array: [tunnelIP, "10.7.0.2", "10.7.0.1"])) as! [String]
-        var connectedProxy: OpaquePointer?
+        var connectedService: OpaquePointer?
         var errors: [String] = []
 
         for ip in candidateIPs {
@@ -291,7 +277,7 @@ private final class DVTLocationSession: @unchecked Sendable {
 
             Self.logStep("2. TCP \(ip):62078")
             var currentProvider: OpaquePointer?
-            var currentProxy: OpaquePointer?
+            var currentService: OpaquePointer?
 
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -318,92 +304,45 @@ private final class DVTLocationSession: @unchecked Sendable {
                 continue
             }
 
-            Self.logStep("3. Proxy connect \(ip):62078")
-            let proxyErr = core_device_proxy_connect(validProvider, &currentProxy)
-            if proxyErr == nil, let validProxy = currentProxy {
+            Self.logStep("3. Lockdown simulate connect \(ip)")
+            let svcErr = lockdown_location_simulation_connect(validProvider, &currentService)
+            if svcErr == nil, let validSvc = currentService {
                 self.provider = validProvider
-                self.proxyClient = validProxy
-                connectedProxy = validProxy
+                self.locService = validSvc
+                connectedService = validSvc
                 break
             } else {
-                if let proxyErr {
-                    if let msgPtr = proxyErr.pointee.message {
+                if let svcErr {
+                    if let msgPtr = svcErr.pointee.message {
                         errors.append("\(ip): \(String(cString: msgPtr))")
                     }
-                    idevice_error_free(proxyErr)
+                    idevice_error_free(svcErr)
                 }
                 idevice_provider_free(validProvider)
             }
         }
 
-        guard let validProxy = connectedProxy else {
+        guard connectedService != nil else {
             close()
             Self.logStep("")
             throw LocSPError.commandFailed(errors.joined(separator: " | "))
-        }
-
-        Self.logStep("4. Create TCP adapter")
-        if let err = core_device_proxy_create_tcp_adapter(validProxy, &adapterStream) {
-            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore adapter"
-            idevice_error_free(err)
-            close()
-            Self.logStep("")
-            throw LocSPError.commandFailed(msg)
-        }
-        guard let validAdapter = adapterStream else {
-            close()
-            Self.logStep("")
-            throw LocSPError.rsdHandshakeFailed
-        }
-
-        Self.logStep("5. RSD handshake")
-        if let err = rsd_handshake_new(validAdapter, &rsdHandshake) {
-            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore RSD"
-            idevice_error_free(err)
-            close()
-            Self.logStep("")
-            throw LocSPError.commandFailed(msg)
-        }
-        guard let validRsd = rsdHandshake else {
-            close()
-            Self.logStep("")
-            throw LocSPError.rsdHandshakeFailed
-        }
-
-        Self.logStep("6. Remote server connect RSD")
-        if let err = remote_server_connect_rsd(validAdapter, validRsd, &remoteServer) {
-            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore RemoteServer"
-            idevice_error_free(err)
-            close()
-            Self.logStep("")
-            throw LocSPError.commandFailed(msg)
-        }
-        guard let validServer = remoteServer else {
-            close()
-            Self.logStep("")
-            throw LocSPError.locationServiceFailed
-        }
-
-        Self.logStep("7. Location simulation new")
-        if let err = location_simulation_new(validServer, &locClient) {
-            let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore LocationSimulation"
-            idevice_error_free(err)
-            close()
-            Self.logStep("")
-            throw LocSPError.commandFailed(msg)
-        }
-        guard locClient != nil else {
-            close()
-            Self.logStep("")
-            throw LocSPError.locationServiceFailed
         }
 
         Self.logStep("")
     }
 
     func setLocation(latitude: Double, longitude: Double) throws {
-        guard let validLocClient = locClient else { throw LocSPError.locationServiceFailed }
-        if let err = location_simulation_set(validLocClient, latitude, longitude) {
+        guard let validLoc = locService else { throw LocSPError.locationServiceFailed }
+        let latStr = String(format: "%.6f", latitude)
+        let lonStr = String(format: "%.6f", longitude)
+
+        let err = latStr.withCString { latPtr in
+            lonStr.withCString { lonPtr in
+                lockdown_location_simulation_set(validLoc, latPtr, lonPtr)
+            }
+        }
+
+        if let err {
             let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore sconosciuto"
             idevice_error_free(err)
             throw LocSPError.commandFailed(msg)
@@ -411,8 +350,8 @@ private final class DVTLocationSession: @unchecked Sendable {
     }
 
     func clearLocation() throws {
-        guard let validLocClient = locClient else { throw LocSPError.locationServiceFailed }
-        if let err = location_simulation_clear(validLocClient) {
+        guard let validLoc = locService else { throw LocSPError.locationServiceFailed }
+        if let err = lockdown_location_simulation_clear(validLoc) {
             let msg = err.pointee.message.map { String(cString: $0) } ?? "Errore sconosciuto"
             idevice_error_free(err)
             throw LocSPError.commandFailed(msg)
@@ -420,11 +359,7 @@ private final class DVTLocationSession: @unchecked Sendable {
     }
 
     func close() {
-        if let locClient { location_simulation_free(locClient); self.locClient = nil }
-        if let remoteServer { remote_server_free(remoteServer); self.remoteServer = nil }
-        if let rsdHandshake { rsd_handshake_free(rsdHandshake); self.rsdHandshake = nil }
-        if let adapterStream { adapter_free(adapterStream); self.adapterStream = nil }
-        if let proxyClient { core_device_proxy_free(proxyClient); self.proxyClient = nil }
+        if let locService { lockdown_location_simulation_free(locService); self.locService = nil }
         if let provider { idevice_provider_free(provider); self.provider = nil }
     }
 }
