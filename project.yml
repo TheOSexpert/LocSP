@@ -23,12 +23,11 @@ targets:
       path: LocSP/Info.plist
       properties:
         UILaunchScreen: {}
-        NSLocalNetworkUsageDescription: "LocSP necessita dell'accesso alla rete locale per comunicare con il tunnel VPN di simulazione GPS."
+        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e simulare la posizione GPS."
         NSBonjourServices:
           - "_apple-mobdev2._tcp"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e simulare la posizione GPS."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kred.locsp
@@ -36,6 +35,7 @@ targets:
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: "LocSP/LocSP-Bridging-Header.h"
         FRAMEWORK_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)"
         HEADER_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
