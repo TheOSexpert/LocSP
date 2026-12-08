@@ -510,23 +510,32 @@ def _locate_and_import_class(class_names: tuple, allow_abstract: bool = False):
 
 def _load_remote_pairing_record(pairing_path: str) -> dict:
     base_dir = os.path.dirname(os.path.abspath(pairing_path))
+    # La build nuova passa direttamente PairingFile_RemoteRP.plist.
+    # Manteniamo i nomi legacy come fallback per installazioni precedenti.
     candidates = [
+        pairing_path,
         os.path.join(base_dir, "remote_pairing.plist"),
         *sorted(glob.glob(os.path.join(base_dir, "remote_*.plist"))),
     ]
 
+    seen = set()
     for path in candidates:
+        path = os.path.abspath(path)
+        if path in seen:
+            continue
+        seen.add(path)
         if os.path.isfile(path):
             with open(path, "rb") as f:
                 rec = plistlib.load(f)
             _log(f"Loaded Remote Pairing record from {os.path.basename(path)}, keys={list(rec.keys())}")
-            if "private_key" not in rec:
-                raise RuntimeError(f"{os.path.basename(path)} non contiene 'private_key' (chiavi: {list(rec.keys())})")
+            required = {"private_key", "public_key", "identifier"}
+            if not required.issubset(rec.keys()):
+                continue
             return rec
 
     raise RuntimeError(
-        f"File 'remote_pairing.plist' non trovato in {base_dir}. "
-        "Copialo nella cartella LocSP accanto a pairingFile.plist."
+        f"Record RemotePairing non valido o non trovato in {base_dir}. "
+        "Importa in LocSP il plist RemotePairing (chiavi private_key, public_key, identifier)."
     )
 
 

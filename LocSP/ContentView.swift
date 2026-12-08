@@ -181,21 +181,31 @@ struct ContentView: View {
                     Circle()
                         .fill(locationManager.hasPairingFile ? Color.green : Color.orange)
                         .frame(width: 9, height: 9)
-                    Text(locationManager.hasPairingFile ? "Pairing OK" : "Pairing Mancante")
-                        .font(.caption)
-                        .fontWeight(.medium)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(locationManager.hasPairingFile ? "RemotePairing OK" : "RemotePairing mancante")
+                            .font(.caption)
+                            .fontWeight(.medium)
+                        Text(locationManager.hasLockdownPairingFile ? "Lockdown importato (opzionale)" : "Lockdown opzionale")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Spacer()
 
                 Button(action: { showingFileImporter = true }) {
-                    Label("Importa Pairing", systemImage: "doc.badge.plus")
+                    Label("Importa plist", systemImage: "doc.badge.plus")
                         .font(.caption)
                         .fontWeight(.semibold)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
+
+            Text("Per il GPS importa il plist RemotePairing. Il Lockdown plist è separato e non serve per avviare la simulazione.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             Picker("Modalità", selection: $spoofMode) {
                 ForEach(SpoofMode.allCases, id: \.self) { mode in

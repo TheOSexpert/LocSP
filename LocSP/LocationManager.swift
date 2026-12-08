@@ -106,34 +106,68 @@ final class LocationManager: ObservableObject {
     private var minimuxerStarted = false
     private var activeGPSEndpoint: (host: String, port: UInt16)?
 
-    private var pairingFileURL: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent("pairingFile.plist")
+    private var documentsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
+    // Minimuxer e il bridge GPS devono usare il record RemotePairing, non Lockdown.
+    private var remotePairingFileURL: URL {
+        documentsURL.appendingPathComponent("PairingFile_RemoteRP.plist")
+    }
+
+    private var lockdownPairingFileURL: URL {
+        documentsURL.appendingPathComponent("PairingFile_Lockdown.plist")
+    }
+
+    @Published var hasLockdownPairingFile = false
+
     init() {
-        hasPairingFile = FileManager.default.fileExists(atPath: pairingFileURL.path)
+        hasPairingFile = FileManager.default.fileExists(atPath: remotePairingFileURL.path)
+        hasLockdownPairingFile = FileManager.default.fileExists(atPath: lockdownPairingFileURL.path)
         Minimuxer.shared.set(MinimuxerParams(backend: .idevice))
     }
 
     func savePairingFile(from sourceURL: URL) {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer {
-            if accessing {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
+            if accessing { sourceURL.stopAccessingSecurityScopedResource() }
         }
 
         do {
-            if FileManager.default.fileExists(atPath: pairingFileURL.path) {
-                try FileManager.default.removeItem(at: pairingFileURL)
+            let data = try Data(contentsOf: sourceURL)
+            guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+                throw LocSPError.invalidPairingFile
             }
-            try FileManager.default.copyItem(at: sourceURL, to: pairingFileURL)
+            let keys = Set(plist.keys)
+            let remoteKeys: Set<String> = ["private_key", "public_key", "identifier"]
+            let lockdownKeys: Set<String> = ["WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey", "HostID", "RootCertificate", "UDID", "EscrowBag", "HostCertificate", "DeviceCertificate"]
+            let isRemote = remoteKeys.isSubset(of: keys)
+            let isLockdown = lockdownKeys.isSubset(of: keys)
+
+            guard isRemote || isLockdown else { throw LocSPError.invalidPairingFile }
+            guard !(isRemote && isLockdown) else {
+                throw LocSPError.commandFailed("Il file contiene entrambi i protocolli. Importa separatamente il plist RemotePairing e quello Lockdown.")
+            }
+
+            // Normalizza anche i plist binari in XML UTF-8: Minimuxer e Python
+            // leggono lo stesso contenuto senza dipendere dal formato originale.
+            let normalizedData = try PropertyListSerialization.data(
+                fromPropertyList: plist,
+                format: .xml,
+                options: 0
+            )
+            let destination = isRemote ? remotePairingFileURL : lockdownPairingFileURL
+            try normalizedData.write(to: destination, options: .atomic)
             minimuxerStarted = false
-            hasPairingFile = true
-            statusMessage = "Pairing file salvato."
+            if isRemote {
+                hasPairingFile = true
+                statusMessage = "RemotePairing importato. È il file necessario per il GPS."
+            } else {
+                hasLockdownPairingFile = true
+                statusMessage = "Lockdown importato. Per avviare il GPS serve anche RemotePairing."
+            }
         } catch {
-            statusMessage = "Errore salvataggio: \(error.localizedDescription)"
+            statusMessage = "Importazione pairing fallita: \(error.localizedDescription)"
         }
     }
 
@@ -142,16 +176,21 @@ final class LocationManager: ObservableObject {
               !pairingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LocSPError.invalidPairingFile
         }
+        guard let plistData = pairingContent.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+              Set(["private_key", "public_key", "identifier"]).isSubset(of: Set(plist.keys)) else {
+            throw LocSPError.commandFailed("Manca il pairing RemotePairing. Importa il plist che contiene private_key, public_key e identifier (non il Lockdown plist).")
+        }
 
         await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
 
         if !minimuxerStarted {
-            let docsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+            let docsPath = documentsURL.path
             do {
                 try await Minimuxer.shared.core.start(
                     pairingFile: pairingContent,
                     mountPath: docsPath,
-                    preferred: nil
+                    preferred: .rppairing
                 )
                 minimuxerStarted = true
             } catch let mmError as MinimuxerError {
@@ -199,7 +238,7 @@ final class LocationManager: ObservableObject {
 
         Task {
             defer { self.isBusy = false }
-            let path = pairingFileURL.path
+            let path = remotePairingFileURL.path
             do {
                 let endpoint = try await ensureMinimuxerReady(pairingPath: path)
                 try await PythonGPSBridge.shared.setLocation(
@@ -222,7 +261,7 @@ final class LocationManager: ObservableObject {
 
         Task {
             defer { self.isBusy = false }
-            let path = pairingFileURL.path
+            let path = remotePairingFileURL.path
             do {
                 let endpoint = try await ensureMinimuxerReady(pairingPath: path)
                 try await PythonGPSBridge.shared.setLocation(
@@ -246,7 +285,7 @@ final class LocationManager: ObservableObject {
         statusMessage = "Avvio percorso..."
 
         Task {
-            let path = pairingFileURL.path
+            let path = remotePairingFileURL.path
             do {
                 let endpoint = try await ensureMinimuxerReady(pairingPath: path)
                 self.activeGPSEndpoint = endpoint
