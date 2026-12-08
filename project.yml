@@ -46,3 +46,21 @@ targets:
         HEADER_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         OTHER_LDFLAGS: "$(inherited) -lz -lbz2 -lsqlite3 -framework Security -framework SystemConfiguration"
+```[cite: 15, 23, 26]
+
+### Step di controllo in `build.yml`
+```yaml
+      - name: Verify Minimuxer dependency
+        run: |
+          set -e
+          if [ ! -f "$GITHUB_WORKSPACE/Dependencies/Minimuxer/Package.swift" ]; then
+            echo "ERRORE: Package.swift non trovato in Dependencies/Minimuxer"
+            exit 1
+          fi
+          echo "Minimuxer OK in $GITHUB_WORKSPACE/Dependencies/Minimuxer"
+```[cite: 15, 24, 26]
+
+<ElicitationsGroup message="Cosa vuoi controllare o sistemare subito dopo?">
+  <Elicitation label="Controlla LocationManager.swift" query="Controlliamo LocationManager.swift per evitare errori di tipi con Minimuxer durante la compilazione."/>
+  <Elicitation label="Controlla gps_bridge.py" query="Verifichiamo come gps_bridge.py si collega a 10.7.0.2 senza usare fd84:..."/>
+</ElicitationsGroup>
