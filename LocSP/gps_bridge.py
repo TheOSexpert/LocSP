@@ -1,4 +1,4 @@
-import asyncio
+limport asyncio
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -406,4 +406,38 @@ def _ensure_connected(pairing_path: str):
         _active_loc_sim = loc_sim
         return
     except Exception as dvt_err:
-        errors.append(f"DVT: {type(d
+        errors.append(f"DVT: {type(dvt_err).__name__}: {dvt_err}")
+
+    _close_all()
+    raise RuntimeError(" | ".join(errors))
+
+
+def set_location(pairing_path: str, lat: float, lon: float) -> str:
+    try:
+        _ensure_connected(pairing_path)
+        if _active_loc_sim is not None:
+            if hasattr(_active_loc_sim, "set"):
+                _run(_active_loc_sim.set(lat, lon))
+            elif hasattr(_active_loc_sim, "simulate_location"):
+                _run(_active_loc_sim.simulate_location(lat, lon))
+            else:
+                return "ERR: Metodo set/simulate_location non trovato"
+            return "OK"
+        return "ERR: Nessuna sessione GPS attiva"
+    except Exception as e:
+        _close_all()
+        return f"ERR: {type(e).__name__}: {e}"
+
+
+def clear_location() -> str:
+    try:
+        if _active_loc_sim is not None:
+            if hasattr(_active_loc_sim, "clear"):
+                _run(_active_loc_sim.clear())
+            elif hasattr(_active_loc_sim, "stop"):
+                _run(_active_loc_sim.stop())
+        _close_all()
+        return "OK"
+    except Exception as e:
+        _close_all()
+        return f"ERR: {type(e).__name__}: {e}"
