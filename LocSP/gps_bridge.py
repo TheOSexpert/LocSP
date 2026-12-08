@@ -92,13 +92,12 @@ def _make_dummy_module(name: str, attrs: dict = None) -> types.ModuleType:
 
 
 def _register_stub(name: str, attrs: dict = None):
-    if name in sys.modules:
-        return
+    """Forza sempre lo stub, anche se sul disco esiste un pacchetto Python rotto senza .so."""
     sys.modules[name] = _make_dummy_module(name, attrs)
 
 
 def _register_stub_if_missing(name: str, attrs: dict = None):
-    """Inietta lo stub SOLO se il modulo reale non è presente nel bundle."""
+    """Inietta lo stub SOLO se il modulo stdlib reale non è presente."""
     if name in sys.modules:
         return
     try:
@@ -148,8 +147,8 @@ for _std_mod in (
         attrs["LOG_ERR"] = 3
     _register_stub_if_missing(_std_mod, attrs)
 
-# 4. Stub per pacchetti C desktop rimossi dal bundle iOS
-_register_stub_if_missing("psutil", {
+# 4. Stub forzati per pacchetti con estensioni C desktop assenti/rotte su iOS
+_register_stub("psutil", {
     "__version__": "5.9.8",
     "Process": lambda *a, **kw: None,
     "process_iter": lambda *a, **kw: [],
@@ -159,39 +158,39 @@ _register_stub_if_missing("psutil", {
 _register_stub("psutil._psutil_osx")
 _register_stub("psutil._psutil_posix")
 
-_register_stub_if_missing("sslpsk_pmd3", {
+_register_stub("sslpsk_pmd3", {
     "__version__": "1.2.2",
     "wrap_socket": lambda *a, **kw: a[0] if a else None,
 })
-_register_stub_if_missing("pytun_pmd3", {
+_register_stub("pytun_pmd3", {
     "__version__": "1.0.0",
     "TunTapDevice": _DummyTunTapDevice,
     "IFF_TUN": 1,
     "IFF_TAP": 2,
     "IFF_NO_PI": 4096,
 })
-_register_stub_if_missing("lzss", {
+_register_stub("lzss", {
     "__version__": "0.3.9",
     "decompress": lambda data, *a, **kw: data,
     "compress": lambda data, *a, **kw: data,
 })
-_register_stub_if_missing("pylzss", {
+_register_stub("pylzss", {
     "__version__": "0.3.9",
     "decompress": lambda data, *a, **kw: data,
     "compress": lambda data, *a, **kw: data,
 })
-_register_stub_if_missing("lzfse", {
+_register_stub("lzfse", {
     "__version__": "0.4.2",
     "decompress": lambda data, *a, **kw: data,
     "compress": lambda data, *a, **kw: data,
 })
-_register_stub_if_missing("pylzfse", {
+_register_stub("pylzfse", {
     "__version__": "0.4.2",
     "decompress": lambda data, *a, **kw: data,
     "compress": lambda data, *a, **kw: data,
 })
-_register_stub_if_missing("backports")
-_register_stub_if_missing("backports.zstd", {
+_register_stub("backports")
+_register_stub("backports.zstd", {
     "__version__": "1.8.1",
     "ZstdError": _DummyException,
     "ZstdCompressor": _DummyClass,
@@ -199,35 +198,35 @@ _register_stub_if_missing("backports.zstd", {
     "compress": lambda data, *a, **kw: data,
     "decompress": lambda data, *a, **kw: data,
 })
-_register_stub_if_missing("qh3", {"__version__": "1.9.4"})
-_register_stub_if_missing("qh3._hazmat", {"Error": _DummyException})
-_register_stub_if_missing("PIL", {"__version__": "10.4.0"})
-_register_stub_if_missing("PIL.Image", {"Image": _DummyClass, "open": lambda *a, **kw: None})
-_register_stub_if_missing("Crypto", {"__version__": "3.20.0"})
-_register_stub_if_missing("Crypto.Cipher")
-_register_stub_if_missing("Crypto.Hash")
-_register_stub_if_missing("Crypto.Util")
-_register_stub_if_missing("pydantic_core", {
+_register_stub("qh3", {"__version__": "1.9.4"})
+_register_stub("qh3._hazmat", {"Error": _DummyException})
+_register_stub("PIL", {"__version__": "10.4.0"})
+_register_stub("PIL.Image", {"Image": _DummyClass, "open": lambda *a, **kw: None})
+_register_stub("Crypto", {"__version__": "3.20.0"})
+_register_stub("Crypto.Cipher")
+_register_stub("Crypto.Hash")
+_register_stub("Crypto.Util")
+_register_stub("pydantic_core", {
     "__version__": "2.20.0",
     "SchemaValidator": _DummyClass,
     "ValidationError": _DummyException,
 })
-_register_stub_if_missing("chardet", {
+_register_stub("chardet", {
     "__version__": "5.2.0",
     "VERSION": "5.2.0",
     "detect": lambda b: {"encoding": "utf-8", "confidence": 1.0},
 })
-_register_stub_if_missing("wcwidth", {
+_register_stub("wcwidth", {
     "__version__": "0.2.13",
     "wcwidth": lambda c: 1,
     "wcswidth": lambda s: len(s),
 })
-_register_stub_if_missing("usb", {"__version__": "1.2.1"})
-_register_stub_if_missing("usb.core", {
+_register_stub("usb", {"__version__": "1.2.1"})
+_register_stub("usb.core", {
     "find": lambda *a, **kw: None,
     "USBError": _DummyException,
 })
-_register_stub_if_missing("usb.util", {
+_register_stub("usb.util", {
     "find_descriptor": lambda *a, **kw: None,
 })
 
@@ -263,8 +262,9 @@ class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loade
         pass
 
 
-if not any(isinstance(f, _IOSOptionalCExtFallback) for f in sys.meta_path):
-    sys.meta_path.append(_IOSOptionalCExtFallback())
+# Inserito in posizione 0 per intercettare PRIMA dei file su disco senza .so
+sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _IOSOptionalCExtFallback)]
+sys.meta_path.insert(0, _IOSOptionalCExtFallback())
 
 
 _loop = None
