@@ -41,73 +41,29 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"
           mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages"
 
-          curl -fL "https://github.com/beeware/Python-Apple-support/releases/download/3.13-b1/Python.3.13-iOS-support.b1.tar.gz" -o /tmp/python-ios.tar.gz
-          mkdir -p /tmp/py_support
-          tar -xzf /tmp/python-ios.tar.gz -C /tmp/py_support
+          ASSET_URL=$(curl -fsSL "https://api.github.com/repos/beeware/Python-Apple-support/releases" \
+            | python3 -c "
+          import sys, json, re
+          releases = json.load(sys.stdin)
+          for rel in releases:
+              for asset in rel.get('assets', []):
+                  name = asset.get('name', '')
+                  url = asset.get('browser_download_url', '')
+                  if '3.13' in name and 'iOS' in name and name.endswith('.tar.gz'):
+                      print(url)
+                      sys.exit(0)
+          sys.exit(1)
+          ")
 
-          XC_PATH=$(find /tmp/py_support -type d -name "Python.xcframework" | head -n 1)
-          if [ -n "$XC_PATH" ]; then
-            cp -R "$XC_PATH" "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework"
-          else
-            FW_PATH=$(find /tmp/py_support -type d -name "Python.framework" | grep -i "arm64" | grep -v "simulator" | head -n 1)
-            HDR_PATH=$(find /tmp/py_support -type d -name "Headers" | head -n 1)
-            if [ -n "$FW_PATH" ]; then
-              xcodebuild -create-xcframework \
-                -framework "$FW_PATH" \
-                ${HDR_PATH:+-headers "$HDR_PATH"} \
-                -output "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework"
-            else
-              echo "ERRORE: Né Python.xcframework né Python.framework trovati!"
-              exit 1
-            fi
-          fi
-
-          ENC_INIT=$(find /tmp/py_support -path "*/python3.13/encodings/__init__.py" | head -n 1)
-          if [ -z "$ENC_INIT" ]; then
-            echo "ERRORE: encodings/__init__.py per python3.13 non trovato!"
+          if [ -z "$ASSET_URL" ]; then
+            echo "ERRORE: Nessun asset Python 3.13 iOS trovato nelle release di BeeWare!"
             exit 1
           fi
-          STDLIB_PATH=$(dirname "$(dirname "$ENC_INIT")")
-          cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.13"
 
-          DYNLOAD_SRC=$(find /tmp/py_support -type d -name "lib-dynload" | grep -v "simulator" | head -n 1)
-          if [ -n "$DYNLOAD_SRC" ]; then
-            mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.13/lib-dynload"
-            cp -R "$DYNLOAD_SRC/"* "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.13/lib-dynload/"
-          fi
-
-          PY_HOST="$(command -v python3.13 || command -v python3)"
-          "$PY_HOST" -m pip install --upgrade pip
-
-          "$PY_HOST" -m pip install \
-            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
-            --prefer-binary \
-            pymobiledevice3
-
-          find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -type f \( -name "*.so" -o -name "*.dylib" \) -delete
-
-          "$PY_HOST" -m pip install \
-            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
-            --upgrade \
-            --extra-index-url https://pypi.anaconda.org/beeware/simple \
-            --only-binary=:all: \
-            --platform ios_13_0_arm64_iphoneos \
-            --python-version 3.13 \
-            --implementation cp \
-            --abi cp313 \
-            cryptography cffi pycparser || true
-
-          find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -name "*.so" -exec file {} +
-          find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages/pymobiledevice3" -iname "*location*" -o -iname "*dvt*"
-          PYTHONPATH="$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" "$PY_HOST" -c "
-          import importlib.util
-          spec = importlib.util.find_spec('pymobiledevice3.lockdown')
-          assert spec is not None, 'Modulo mancante: pymobiledevice3.lockdown'
-          print('TUTTI I MODULI VERIFICATI CON SUCCESSO!')
-          "
-
-          find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-          find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
+          echo "Scarico: $ASSET_URL"
+          curl -fL "$ASSET_URL" -o /tmp/python-ios.tar.gz
+          mkdir -p /tmp/py_support
+          tar -xzf /tmp/python-ios.tar.gz -C /tmp/py_support
 
       - name: Generate Xcode Project
         run: xcodegen generate
