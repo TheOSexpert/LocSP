@@ -8,7 +8,6 @@ import platform
 import plistlib
 import re
 import socket
-import struct
 import sys
 import sysconfig
 import types
@@ -205,51 +204,7 @@ def _close_all():
     _active_lockdown = None
 
 
-def _get_local_wifi_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return None
-
-
-def _trigger_local_network_prompt():
-    """Forza la comparsa del popup iOS 'Rete locale' inviando un pacchetto UDP multicast mDNS."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.sendto(b"\x00", ("224.0.0.251", 5353))
-        s.close()
-    except Exception:
-        pass
-
-
-def _probe_query_type(ip: str, port: int = 62078) -> tuple:
-    try:
-        with socket.create_connection((ip, port), timeout=2.5) as s:
-            payload = plistlib.dumps({"Request": "QueryType"})
-            s.sendall(struct.pack(">I", len(payload)) + payload)
-            hdr = s.recv(4)
-            if len(hdr) < 4:
-                return False, "EOF"
-            length = struct.unpack(">I", hdr)[0]
-            data = b""
-            while len(data) < length:
-                chunk = s.recv(length - len(data))
-                if not chunk:
-                    break
-                data += chunk
-            resp = plistlib.loads(data)
-            return True, resp.get("Type", "OK")
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-
-
 def _locate_and_import_class(class_names: tuple):
-    """Trova la definizione top-level reale di una classe in pymobiledevice3 e verifica hasattr."""
     import pymobiledevice3
     pkg_root = os.path.dirname(pymobiledevice3.__file__)
     patterns = [(cname, re.compile(rf"^class\s+{re.escape(cname)}\b", re.MULTILINE)) for cname in class_names]
@@ -285,26 +240,9 @@ def _locate_and_import_class(class_names: tuple):
     raise RuntimeError(f"Classe reale non trovata per {class_names}")
 
 
-def _start_rsd_over_core_device_proxy(lockdown):
+def _open_rsd_from_tunnel(tunnel_cm):
     global _active_tunnel_cm, _active_tunnel, _active_rsd
-
-    CoreDeviceProxy = _locate_and_import_class(("CoreDeviceProxy",))
     RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
-
-    if hasattr(CoreDeviceProxy, "create"):
-        proxy = _run(CoreDeviceProxy.create(lockdown))
-    else:
-        proxy = CoreDeviceProxy(lockdown)
-        if hasattr(proxy, "connect"):
-            _run(proxy.connect())
-    _active_tunnel = proxy
-
-    if hasattr(proxy, "start_tcp_tunnel"):
-        tunnel_cm = proxy.start_tcp_tunnel()
-    elif hasattr(proxy, "create_tcp_tunnel"):
-        tunnel_cm = proxy.create_tcp_tunnel()
-    else:
-        raise RuntimeError("CoreDeviceProxy non supporta start_tcp_tunnel")
 
     if inspect.isawaitable(tunnel_cm):
         tunnel_cm = _run(tunnel_cm)
@@ -334,6 +272,54 @@ def _start_rsd_over_core_device_proxy(lockdown):
     return rsd
 
 
+def _try_remote_pairing(ip: str, pair_record: dict):
+    """Percorso stile SideStore: tenta connessione via remotepairingd (porta 49152)."""
+    RemotePairing = _locate_and_import_class(("RemotePairingProtocol", "RemotePairingTunnelService"))
+    # Verifica rapida se la porta 49152 accetta connessioni sul Device IP
+    with socket.create_connection((ip, 49152), timeout=2.0):
+        pass
+
+    if hasattr(RemotePairing, "create"):
+        rp = _run(RemotePairing.create(ip, 49152, pair_record=pair_record))
+    else:
+        rp = RemotePairing(ip, 49152)
+        if hasattr(rp, "connect"):
+            _run(rp.connect())
+
+    if hasattr(rp, "start_tcp_tunnel"):
+        return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
+    if hasattr(rp, "create_tcp_tunnel"):
+        return _open_rsd_from_tunnel(rp.create_tcp_tunnel())
+    raise RuntimeError("RemotePairing non espone start_tcp_tunnel")
+
+
+def _try_lockdown_rsd(ip: str, pair_record: dict):
+    """Percorso Lockdown (porta 62078) -> CoreDeviceProxy -> RSD."""
+    global _active_lockdown
+    from pymobiledevice3.lockdown import create_using_tcp
+
+    lockdown = _run(create_using_tcp(
+        hostname=ip,
+        pair_record=pair_record,
+        autopair=False,
+    ))
+    _active_lockdown = lockdown
+
+    CoreDeviceProxy = _locate_and_import_class(("CoreDeviceProxy",))
+    if hasattr(CoreDeviceProxy, "create"):
+        proxy = _run(CoreDeviceProxy.create(lockdown))
+    else:
+        proxy = CoreDeviceProxy(lockdown)
+        if hasattr(proxy, "connect"):
+            _run(proxy.connect())
+
+    if hasattr(proxy, "start_tcp_tunnel"):
+        return _open_rsd_from_tunnel(proxy.start_tcp_tunnel())
+    if hasattr(proxy, "create_tcp_tunnel"):
+        return _open_rsd_from_tunnel(proxy.create_tcp_tunnel())
+    raise RuntimeError("CoreDeviceProxy non supporta start_tcp_tunnel")
+
+
 def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
     global _active_dvt_cm
     dvt_obj = DvtCls(service_provider)
@@ -354,12 +340,10 @@ def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
 
 
 def _ensure_connected(pairing_path: str):
-    global _active_lockdown, _active_dvt, _active_loc_sim
+    global _active_dvt, _active_loc_sim
 
     if _active_loc_sim is not None:
         return
-
-    from pymobiledevice3.lockdown import create_using_tcp
 
     DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
     LocationSimulation = _locate_and_import_class(("LocationSimulation",))
@@ -371,57 +355,31 @@ def _ensure_connected(pairing_path: str):
     if missing_keys:
         raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
 
-    candidate_ips = ["10.7.0.1", "10.7.0.2"]
-    wifi_ip = _get_local_wifi_ip()
-    if wifi_ip and wifi_ip not in candidate_ips:
-        candidate_ips.append(wifi_ip)
-
-    _trigger_local_network_prompt()
-
-    probe_errors = []
-    working_ip = None
-    for ip in candidate_ips:
-        ok, info = _probe_query_type(ip)
-        if ok:
-            working_ip = ip
-            break
-        probe_errors.append(f"{ip} ({info})")
-
-    if working_ip is None:
-        raise RuntimeError("Nessun lockdownd raggiungibile: " + " | ".join(probe_errors))
-
-    try:
-        lockdown = _run(create_using_tcp(
-            hostname=working_ip,
-            pair_record=pair_record,
-            autopair=False,
-        ))
-        _active_lockdown = lockdown
-    except Exception as e:
-        raise RuntimeError(f"Lockdown {working_ip} fallito: {type(e).__name__}: {e}")
-
+    # Testa entrambi gli IP di LocalDevVPN (10.7.0.1 e 10.7.0.2) con RemotePairing e Lockdown+RSD
     errors = []
+    for ip in ("10.7.0.1", "10.7.0.2"):
+        # 1. Metodo SideStore (RemotePairing su porta 49152)
+        try:
+            rsd = _try_remote_pairing(ip, pair_record)
+            dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
+            _active_dvt = dvt
+            _active_loc_sim = loc_sim
+            return
+        except Exception as e:
+            errors.append(f"{ip}:49152 ({type(e).__name__}: {e})")
+            _close_all()
 
-    # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DVT -> LocationSimulation
-    try:
-        rsd = _start_rsd_over_core_device_proxy(lockdown)
-        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
-        _active_dvt = dvt
-        _active_loc_sim = loc_sim
-        return
-    except Exception as rsd_err:
-        errors.append(f"RSD: {type(rsd_err).__name__}: {rsd_err}")
+        # 2. Metodo Lockdown (62078) -> CoreDeviceProxy -> RSD
+        try:
+            rsd = _try_lockdown_rsd(ip, pair_record)
+            dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
+            _active_dvt = dvt
+            _active_loc_sim = loc_sim
+            return
+        except Exception as e:
+            errors.append(f"{ip}:62078 ({type(e).__name__}: {e})")
+            _close_all()
 
-    # Percorso 2 (Fallback diretto su lockdown)
-    try:
-        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, lockdown)
-        _active_dvt = dvt
-        _active_loc_sim = loc_sim
-        return
-    except Exception as dvt_err:
-        errors.append(f"DVT: {type(dvt_err).__name__}: {dvt_err}")
-
-    _close_all()
     raise RuntimeError(" | ".join(errors))
 
 
