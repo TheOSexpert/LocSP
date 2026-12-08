@@ -7,6 +7,8 @@ import os
 import pkgutil
 import platform
 import plistlib
+import socket
+import struct
 import sys
 import sysconfig
 import traceback
@@ -196,6 +198,28 @@ def _close_all():
     _active_lockdown = None
 
 
+def _probe_query_type(ip: str, port: int = 62078) -> str:
+    """Test rapido diretto su lockdownd per distinguere blocco VPN da errore pairing/TLS."""
+    try:
+        with socket.create_connection((ip, port), timeout=3.0) as s:
+            payload = plistlib.dumps({"Request": "QueryType"})
+            s.sendall(struct.pack(">I", len(payload)) + payload)
+            hdr = s.recv(4)
+            if len(hdr) < 4:
+                return f"EOF su QueryType (ricevuti {len(hdr)} byte)"
+            length = struct.unpack(">I", hdr)[0]
+            data = b""
+            while len(data) < length:
+                chunk = s.recv(length - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            resp = plistlib.loads(data)
+            return f"QueryType OK ({resp.get('Type', resp)})"
+    except Exception as e:
+        return f"QueryType ERR ({type(e).__name__}: {e})"
+
+
 def _find_class_in_pmd3(class_name: str):
     import pymobiledevice3
     candidates = [
@@ -242,14 +266,12 @@ def _ensure_connected(pairing_path: str):
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
 
-    # Verifica minima delle chiavi del pairing file
     missing_keys = [k for k in ("HostID", "HostCertificate", "HostPrivateKey") if k not in pair_record]
     if missing_keys:
         raise RuntimeError(f"Pairing file incompleto, chiavi mancanti: {missing_keys}")
 
     ip = "10.7.0.2"
     try:
-        # autopair=False evita che lockdownd chiuda bruscamente la connessione su LocalDevVPN
         lockdown = _run(create_using_tcp(
             hostname=ip,
             pair_record=pair_record,
@@ -257,9 +279,10 @@ def _ensure_connected(pairing_path: str):
         ))
         _active_lockdown = lockdown
     except Exception as e:
-        tb_lines = [l.strip() for l in traceback.format_exc().splitlines() if "lockdown" in l or "service_connection" in l]
-        where = tb_lines[-1] if tb_lines else ""
-        raise RuntimeError(f"Lockdown {ip} fallito: {type(e).__name__}: {e} [{where}]")
+        frames = traceback.extract_tb(e.__traceback__)
+        chain = " -> ".join(f"{os.path.basename(f.filename)}:{f.name}" for f in frames[-4:])
+        probe = _probe_query_type(ip)
+        raise RuntimeError(f"Lockdown {ip}: {type(e).__name__} | {chain} | {probe}")
 
     errors = []
     if DvtSecureSocketProxyService is not None and LocationSimulation is not None:
