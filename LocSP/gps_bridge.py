@@ -42,6 +42,14 @@ class _DummyException(Exception):
     pass
 
 
+class _DummyTunTapDevice:
+    def __init__(self, *a, **kw):
+        self.name = "utun0"
+        self.mtu = 1500
+    def close(self):
+        pass
+
+
 def _make_dummy_module(name: str, attrs: dict = None) -> types.ModuleType:
     mod = types.ModuleType(name)
     mod.__path__ = []
@@ -59,7 +67,17 @@ def _register_stub(name: str, attrs: dict = None):
     sys.modules[name] = _make_dummy_module(name, attrs)
 
 
-# 3. Stub per moduli stdlib POSIX/macOS assenti su iOS
+def _register_stub_if_missing(name: str, attrs: dict = None):
+    """Inietta lo stub SOLO se il modulo reale non è presente nel bundle."""
+    if name in sys.modules:
+        return
+    try:
+        importlib.import_module(name)
+    except Exception:
+        sys.modules[name] = _make_dummy_module(name, attrs)
+
+
+# 3. Stub per moduli stdlib POSIX/macOS assenti o vietati su iOS
 for _std_mod in (
     "_posixsubprocess",
     "_scproxy",
@@ -71,33 +89,37 @@ for _std_mod in (
     "pwd",
     "readline",
     "_multiprocessing",
+    "syslog",
+    "_curses",
 ):
-    if _std_mod not in sys.modules:
-        try:
-            __import__(_std_mod)
-        except ImportError:
-            attrs = {}
-            if _std_mod == "_posixsubprocess":
-                attrs["fork_exec"] = lambda *a, **kw: (_ for _ in ()).throw(OSError("fork_exec non supportato su iOS"))
-            elif _std_mod == "_scproxy":
-                attrs["_get_proxy_settings"] = lambda: {}
-                attrs["_get_proxies"] = lambda: {}
-            elif _std_mod == "termios":
-                attrs["tcgetattr"] = lambda fd: [0, 0, 0, 0, 0, 0, []]
-                attrs["tcsetattr"] = lambda *a, **kw: None
-                attrs["TCSANOW"] = 0
-                attrs["ECHO"] = 8
-                attrs["ICANON"] = 2
-            elif _std_mod == "pwd":
-                attrs["getpwuid"] = lambda uid: ("mobile", "x", uid, uid, "", "/var/mobile", "/bin/sh")
-                attrs["getpwnam"] = lambda name: ("mobile", "x", 501, 501, "", "/var/mobile", "/bin/sh")
-            elif _std_mod == "grp":
-                attrs["getgrgid"] = lambda gid: ("mobile", "x", gid, [])
-                attrs["getgrnam"] = lambda name: ("mobile", "x", 501, [])
-            _register_stub(_std_mod, attrs)
+    attrs = {}
+    if _std_mod == "_posixsubprocess":
+        attrs["fork_exec"] = lambda *a, **kw: (_ for _ in ()).throw(OSError("fork_exec non supportato su iOS"))
+    elif _std_mod == "_scproxy":
+        attrs["_get_proxy_settings"] = lambda: {}
+        attrs["_get_proxies"] = lambda: {}
+    elif _std_mod == "termios":
+        attrs["tcgetattr"] = lambda fd: [0, 0, 0, 0, 0, 0, []]
+        attrs["tcsetattr"] = lambda *a, **kw: None
+        attrs["TCSANOW"] = 0
+        attrs["ECHO"] = 8
+        attrs["ICANON"] = 2
+    elif _std_mod == "pwd":
+        attrs["getpwuid"] = lambda uid: ("mobile", "x", uid, uid, "", "/var/mobile", "/bin/sh")
+        attrs["getpwnam"] = lambda name: ("mobile", "x", 501, 501, "", "/var/mobile", "/bin/sh")
+    elif _std_mod == "grp":
+        attrs["getgrgid"] = lambda gid: ("mobile", "x", gid, [])
+        attrs["getgrnam"] = lambda name: ("mobile", "x", 501, [])
+    elif _std_mod == "syslog":
+        attrs["syslog"] = lambda *a, **kw: None
+        attrs["openlog"] = lambda *a, **kw: None
+        attrs["closelog"] = lambda *a, **kw: None
+        attrs["LOG_INFO"] = 6
+        attrs["LOG_ERR"] = 3
+    _register_stub_if_missing(_std_mod, attrs)
 
 # 4. Stub per pacchetti C desktop rimossi dal bundle iOS
-_register_stub("psutil", {
+_register_stub_if_missing("psutil", {
     "__version__": "5.9.8",
     "Process": lambda *a, **kw: None,
     "process_iter": lambda *a, **kw: [],
@@ -106,10 +128,40 @@ _register_stub("psutil", {
 })
 _register_stub("psutil._psutil_osx")
 _register_stub("psutil._psutil_posix")
-_register_stub("sslpsk_pmd3", {"__version__": "1.2.2", "wrap_socket": lambda *a, **kw: a[0] if a else None})
-_register_stub("pylzss", {"__version__": "0.3.9", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
-_register_stub("backports")
-_register_stub("backports.zstd", {
+
+_register_stub_if_missing("sslpsk_pmd3", {
+    "__version__": "1.2.2",
+    "wrap_socket": lambda *a, **kw: a[0] if a else None,
+})
+_register_stub_if_missing("pytun_pmd3", {
+    "__version__": "1.0.0",
+    "TunTapDevice": _DummyTunTapDevice,
+    "IFF_TUN": 1,
+    "IFF_TAP": 2,
+    "IFF_NO_PI": 4096,
+})
+_register_stub_if_missing("lzss", {
+    "__version__": "0.3.9",
+    "decompress": lambda data, *a, **kw: data,
+    "compress": lambda data, *a, **kw: data,
+})
+_register_stub_if_missing("pylzss", {
+    "__version__": "0.3.9",
+    "decompress": lambda data, *a, **kw: data,
+    "compress": lambda data, *a, **kw: data,
+})
+_register_stub_if_missing("lzfse", {
+    "__version__": "0.4.2",
+    "decompress": lambda data, *a, **kw: data,
+    "compress": lambda data, *a, **kw: data,
+})
+_register_stub_if_missing("pylzfse", {
+    "__version__": "0.4.2",
+    "decompress": lambda data, *a, **kw: data,
+    "compress": lambda data, *a, **kw: data,
+})
+_register_stub_if_missing("backports")
+_register_stub_if_missing("backports.zstd", {
     "__version__": "1.8.1",
     "ZstdError": _DummyException,
     "ZstdCompressor": object,
@@ -117,21 +169,37 @@ _register_stub("backports.zstd", {
     "compress": lambda data, *a, **kw: data,
     "decompress": lambda data, *a, **kw: data,
 })
-_register_stub("qh3", {"__version__": "1.9.4"})
-_register_stub("qh3._hazmat", {"Error": _DummyException})
-_register_stub("PIL", {"__version__": "10.4.0"})
-_register_stub("PIL.Image", {"Image": object, "open": lambda *a, **kw: None})
-_register_stub("Crypto", {"__version__": "3.20.0"})
-_register_stub("Crypto.Cipher")
-_register_stub("Crypto.Hash")
-_register_stub("Crypto.Util")
-_register_stub("pydantic_core", {"__version__": "2.20.0", "SchemaValidator": object, "ValidationError": _DummyException})
-_register_stub("chardet", {
+_register_stub_if_missing("qh3", {"__version__": "1.9.4"})
+_register_stub_if_missing("qh3._hazmat", {"Error": _DummyException})
+_register_stub_if_missing("PIL", {"__version__": "10.4.0"})
+_register_stub_if_missing("PIL.Image", {"Image": object, "open": lambda *a, **kw: None})
+_register_stub_if_missing("Crypto", {"__version__": "3.20.0"})
+_register_stub_if_missing("Crypto.Cipher")
+_register_stub_if_missing("Crypto.Hash")
+_register_stub_if_missing("Crypto.Util")
+_register_stub_if_missing("pydantic_core", {
+    "__version__": "2.20.0",
+    "SchemaValidator": object,
+    "ValidationError": _DummyException,
+})
+_register_stub_if_missing("chardet", {
     "__version__": "5.2.0",
     "VERSION": "5.2.0",
     "detect": lambda b: {"encoding": "utf-8", "confidence": 1.0},
 })
-_register_stub("wcwidth", {"__version__": "0.2.13", "wcwidth": lambda c: 1, "wcswidth": lambda s: len(s)})
+_register_stub_if_missing("wcwidth", {
+    "__version__": "0.2.13",
+    "wcwidth": lambda c: 1,
+    "wcswidth": lambda s: len(s),
+})
+_register_stub_if_missing("usb", {"__version__": "1.2.1"})
+_register_stub_if_missing("usb.core", {
+    "find": lambda *a, **kw: None,
+    "USBError": _DummyException,
+})
+_register_stub_if_missing("usb.util", {
+    "find_descriptor": lambda *a, **kw: None,
+})
 
 
 class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -139,11 +207,16 @@ class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loade
         "PIL.",
         "Crypto.",
         "qh3.",
+        "lzss.",
         "pylzss.",
+        "lzfse.",
+        "pylzfse.",
+        "pytun_pmd3.",
         "psutil.",
         "pydantic_core.",
         "chardet.",
         "sslpsk_pmd3.",
+        "usb.",
     )
 
     def find_spec(self, fullname, path, target=None):
@@ -274,10 +347,10 @@ def _open_rsd_from_tunnel(tunnel_cm):
 
 def _try_remote_pairing(ip: str, pair_record: dict):
     """Percorso stile SideStore: tenta connessione via remotepairingd (porta 49152)."""
-    RemotePairing = _locate_and_import_class(("RemotePairingProtocol", "RemotePairingTunnelService"))
-    # Verifica rapida se la porta 49152 accetta connessioni sul Device IP
     with socket.create_connection((ip, 49152), timeout=2.0):
         pass
+
+    RemotePairing = _locate_and_import_class(("RemotePairingProtocol", "RemotePairingTunnelService"))
 
     if hasattr(RemotePairing, "create"):
         rp = _run(RemotePairing.create(ip, 49152, pair_record=pair_record))
@@ -355,7 +428,6 @@ def _ensure_connected(pairing_path: str):
     if missing_keys:
         raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
 
-    # Testa entrambi gli IP di LocalDevVPN (10.7.0.1 e 10.7.0.2) con RemotePairing e Lockdown+RSD
     errors = []
     for ip in ("10.7.0.1", "10.7.0.2"):
         # 1. Metodo SideStore (RemotePairing su porta 49152)
