@@ -15,7 +15,8 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v9"
+_BRIDGE_VER = "v10"
+_REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
 
@@ -384,13 +385,10 @@ def _locate_and_import_class(class_names: tuple, allow_abstract: bool = False):
                         if hasattr(mod, cname):
                             cls = getattr(mod, cname)
                             if not allow_abstract and inspect.isabstract(cls):
-                                _log(f"SKIP abstract class {mod_name}.{cname}")
                                 continue
-                            _log(f"FOUND class {mod_name}.{cname}")
                             return cls
                     except Exception as e:
                         last_import_err = f"{mod_name}.{cname}: {type(e).__name__}: {e}"
-                        _log(f"IMPORT ERR {last_import_err}")
 
     if last_import_err:
         raise RuntimeError(f"Errore import {class_names}: {last_import_err}")
@@ -432,27 +430,6 @@ def _open_rsd_from_tunnel(tunnel_cm):
     return rsd
 
 
-def _call_with_matching_kwargs(func, ip: str, port: int, pair_record: dict):
-    sig = inspect.signature(func)
-    kwargs = {}
-    remote_id = pair_record.get("UDID") or pair_record.get("SystemBUID") or pair_record.get("HostID") or "ios-device"
-    for pname, param in sig.parameters.items():
-        if pname == "self":
-            continue
-        if pname in ("hostname", "host", "ip", "address"):
-            kwargs[pname] = ip
-        elif pname == "port":
-            kwargs[pname] = port
-        elif pname in ("pair_record", "pairing_record", "record"):
-            kwargs[pname] = pair_record
-        elif pname in ("remote_identifier", "identifier", "udid"):
-            kwargs[pname] = remote_id
-        elif pname == "autopair":
-            kwargs[pname] = False
-    _log(f"Calling {func} with kwargs keys={list(kwargs.keys())} (sig={sig})")
-    return _run(func(**kwargs))
-
-
 def _short_tb(exc: Exception) -> str:
     tb = traceback.extract_tb(exc.__traceback__)
     if not tb:
@@ -463,38 +440,29 @@ def _short_tb(exc: Exception) -> str:
 
 
 def _try_remote_pairing(ip: str, pair_record: dict):
-    """Percorso SideStore: connessione diretta via RemotePairing su 10.7.0.2:49152."""
+    """Percorso SideStore: connessione diretta via RemotePairing su porta 49152."""
     RemotePairing = _locate_and_import_class((
+        "RemotePairingTunnelService",
         "RemotePairingTcpTunnelService",
         "TcpRemotePairingProtocol",
-        "RemotePairingTunnelService",
-        "RemotePairingManualPairingService",
     ))
 
-    target_fn = RemotePairing.create if hasattr(RemotePairing, "create") else RemotePairing
-    sig_str = f"{RemotePairing.__name__}{inspect.signature(target_fn)}"
-    _log(f"Trying RemotePairing on {ip}:49152 using {sig_str}")
-
+    _log(f"Trying {RemotePairing.__name__} on {ip}:49152 with remote_identifier={_REMOTE_ID}")
+    rp = None
     try:
-        rp = _call_with_matching_kwargs(target_fn, ip, 49152, pair_record)
-        _log(f"RemotePairing instance created: {type(rp).__name__}, methods={[m for m in dir(rp) if 'tunnel' in m or 'connect' in m]}")
-        if not hasattr(RemotePairing, "create") and hasattr(rp, "connect"):
-            _log("Calling rp.connect()")
-            _run(rp.connect())
-
-        if hasattr(rp, "start_tcp_tunnel"):
-            _log("Calling rp.start_tcp_tunnel()")
-            return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
-        if hasattr(rp, "create_tcp_tunnel"):
-            _log("Calling rp.create_tcp_tunnel()")
-            return _open_rsd_from_tunnel(rp.create_tcp_tunnel())
-        if hasattr(rp, "start_tunnel"):
-            _log("Calling rp.start_tunnel()")
-            return _open_rsd_from_tunnel(rp.start_tunnel())
-        raise RuntimeError(f"{RemotePairing.__name__} non espone start_tcp_tunnel")
+        rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=49152, connect_timeout=4.0)
+        _run(rp.connect())
+        _log("rp.connect() OK -> starting TCP tunnel")
+        return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
     except Exception as e:
-        _log("TRACEBACK RemotePairing:\n" + traceback.format_exc())
-        raise RuntimeError(f"[{sig_str}] {type(e).__name__}: {e}{_short_tb(e)}")
+        _log(f"ERROR on {ip}:49152 -> {type(e).__name__}: {e}")
+        _log("TRACEBACK:\n" + traceback.format_exc())
+        if rp is not None:
+            try:
+                _log("SOURCE rp.connect:\n" + inspect.getsource(rp.connect))
+            except Exception:
+                pass
+        raise RuntimeError(f"{ip}:49152 {type(e).__name__}: {e}{_short_tb(e)}")
 
 
 def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
@@ -525,27 +493,25 @@ def _ensure_connected(pairing_path: str):
     if _active_loc_sim is not None:
         return
 
-    _log(f"Loading pairing file: {pairing_path}")
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
-    _log(f"Pairing keys: {list(pair_record.keys())}")
-
-    missing_keys = [k for k in ("HostID", "HostCertificate", "HostPrivateKey") if k not in pair_record]
-    if missing_keys:
-        raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
 
     DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
     LocationSimulation = _locate_and_import_class(("LocationSimulation",))
 
-    try:
-        rsd = _try_remote_pairing("10.7.0.2", pair_record)
-        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
-        _active_dvt = dvt
-        _active_loc_sim = loc_sim
-        return
-    except Exception as e:
-        _close_all()
-        raise RuntimeError(f"10.7.0.2:49152 -> {e}")
+    errors = []
+    for ip in ("10.7.0.2", "192.168.1.3"):
+        try:
+            rsd = _try_remote_pairing(ip, pair_record)
+            dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
+            _active_dvt = dvt
+            _active_loc_sim = loc_sim
+            return
+        except Exception as e:
+            errors.append(str(e))
+            _close_all()
+
+    raise RuntimeError(" | ".join(errors))
 
 
 def set_location(pairing_path: str, lat: float, lon: float) -> str:
@@ -559,11 +525,9 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
             elif hasattr(_active_loc_sim, "simulate_location"):
                 _run(_active_loc_sim.simulate_location(lat, lon))
             else:
-                _log("ERR: Metodo set/simulate_location non trovato")
                 return f"ERR [{_BRIDGE_VER}]: Metodo set/simulate_location non trovato"
             _log("set_location OK")
             return "OK"
-        _log("ERR: Nessuna sessione GPS attiva")
         return f"ERR [{_BRIDGE_VER}]: Nessuna sessione GPS attiva"
     except Exception as e:
         _log("FATAL set_location:\n" + traceback.format_exc())
