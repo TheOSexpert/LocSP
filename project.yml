@@ -1,39 +1,10 @@
-name: LocSP
-options:
-  bundleIdPrefix: com.kred
-  deploymentTarget:
-    iOS: "17.0"
-
 targets:
   LocSP:
-    type: application
-    platform: iOS
-    sources:
-      - path: LocSP
-        excludes:
-          - "Vendor/**"
-          - "PythonBundle/**"
-          - "LocSP-Bridging-Header.h"
-      - path: LocSP/PythonBundle
-        type: folder
-    dependencies:
-      - framework: LocSP/Vendor/Python.xcframework
-        embed: true
+    # ... (lascia invariate le tue impostazioni esistenti)
     info:
       path: LocSP/Info.plist
       properties:
-        UILaunchScreen: {}
-        NSLocalNetworkUsageDescription: "LocSP necessita dell'accesso alla rete locale per comunicare con il tunnel VPN di simulazione GPS."
-        NSBonjourServices:
-          - "_apple-mobdev2._tcp"
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.kred.locsp
-        PRODUCT_NAME: LocSP
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)"
-        HEADER_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
-        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
-        OTHER_LDFLAGS: "$(inherited) -lz -lbz2 -lsqlite3 -framework Security -framework SystemConfiguration"
+        # ... (lascia le altre chiavi già presenti)
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e simulare la posizione GPS."
