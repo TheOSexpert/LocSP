@@ -13,7 +13,7 @@ import sys
 import sysconfig
 import types
 
-_BRIDGE_VER = "v5"
+_BRIDGE_VER = "v6"
 
 # 0. Evita PackageNotFoundError quando mancano cartelle .dist-info nel bundle iOS
 _orig_metadata_version = importlib.metadata.version
@@ -354,7 +354,7 @@ def _close_all():
     _active_lockdown = None
 
 
-def _locate_and_import_class(class_names: tuple):
+def _locate_and_import_class(class_names: tuple, allow_abstract: bool = False):
     import pymobiledevice3
     pkg_root = os.path.dirname(pymobiledevice3.__file__)
     patterns = [(cname, re.compile(rf"^class\s+{re.escape(cname)}\b", re.MULTILINE)) for cname in class_names]
@@ -381,13 +381,16 @@ def _locate_and_import_class(class_names: tuple):
                     try:
                         mod = importlib.import_module(mod_name)
                         if hasattr(mod, cname):
-                            return getattr(mod, cname)
+                            cls = getattr(mod, cname)
+                            if not allow_abstract and inspect.isabstract(cls):
+                                continue
+                            return cls
                     except Exception as e:
                         last_import_err = f"{mod_name}.{cname}: {type(e).__name__}: {e}"
 
     if last_import_err:
         raise RuntimeError(f"Errore import {class_names}: {last_import_err}")
-    raise RuntimeError(f"Classe reale non trovata per {class_names}")
+    raise RuntimeError(f"Classe concreta non trovata per {class_names}")
 
 
 def _open_rsd_from_tunnel(tunnel_cm):
@@ -422,17 +425,40 @@ def _open_rsd_from_tunnel(tunnel_cm):
     return rsd
 
 
+def _call_with_matching_kwargs(func, ip: str, port: int, pair_record: dict):
+    sig = inspect.signature(func)
+    kwargs = {}
+    remote_id = pair_record.get("UDID") or pair_record.get("SystemBUID") or pair_record.get("HostID") or "ios-device"
+    for pname, param in sig.parameters.items():
+        if pname == "self":
+            continue
+        if pname in ("hostname", "host", "ip", "address"):
+            kwargs[pname] = ip
+        elif pname == "port":
+            kwargs[pname] = port
+        elif pname in ("pair_record", "pairing_record"):
+            kwargs[pname] = pair_record
+        elif pname in ("remote_identifier", "identifier", "udid"):
+            kwargs[pname] = remote_id
+    return _run(func(**kwargs))
+
+
 def _try_remote_pairing(ip: str, pair_record: dict):
     """Percorso stile SideStore: tenta connessione via remotepairingd (porta 49152)."""
     with socket.create_connection((ip, 49152), timeout=2.0):
         pass
 
-    RemotePairing = _locate_and_import_class(("RemotePairingProtocol", "RemotePairingTunnelService"))
+    RemotePairing = _locate_and_import_class((
+        "RemotePairingTcpTunnelService",
+        "TcpRemotePairingProtocol",
+        "RemotePairingTunnelService",
+        "RemotePairingManualPairingService",
+    ))
 
     if hasattr(RemotePairing, "create"):
-        rp = _run(RemotePairing.create(ip, 49152, pair_record=pair_record))
+        rp = _call_with_matching_kwargs(RemotePairing.create, ip, 49152, pair_record)
     else:
-        rp = RemotePairing(ip, 49152)
+        rp = _call_with_matching_kwargs(RemotePairing, ip, 49152, pair_record)
         if hasattr(rp, "connect"):
             _run(rp.connect())
 
@@ -440,7 +466,9 @@ def _try_remote_pairing(ip: str, pair_record: dict):
         return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
     if hasattr(rp, "create_tcp_tunnel"):
         return _open_rsd_from_tunnel(rp.create_tcp_tunnel())
-    raise RuntimeError("RemotePairing non espone start_tcp_tunnel")
+    if hasattr(rp, "start_tunnel"):
+        return _open_rsd_from_tunnel(rp.start_tunnel())
+    raise RuntimeError(f"{RemotePairing.__name__} non espone start_tcp_tunnel")
 
 
 def _try_lockdown_rsd(ip: str, pair_record: dict):
