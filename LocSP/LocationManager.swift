@@ -6,6 +6,7 @@ import Minimuxer
 
 enum LocSPError: LocalizedError {
     case invalidPairingFile
+    case minimuxerFailed(String)
     case pythonInitFailed(String)
     case commandFailed(String)
 
@@ -13,11 +14,68 @@ enum LocSPError: LocalizedError {
         switch self {
         case .invalidPairingFile:
             return "File di pairing non valido o illeggibile."
+        case .minimuxerFailed(let detail):
+            return "Errore Minimuxer: \(detail)"
         case .pythonInitFailed(let detail):
             return "Errore Python: \(detail)"
         case .commandFailed(let msg):
             return "Errore GPS: \(msg)"
         }
+    }
+}
+
+private final class LocSPConnectionBindingState: @unchecked Sendable {
+    private let lock = NSLock()
+    var mode: DeviceConnectionMode = .localVPN
+    var overridePeerIp: String = "10.7.0.2"
+    var remoteServerIp: String = ""
+    var tunnelIfaceIp: String?
+    var tunnelIfaceSubnetMask: String?
+    var tunnelPeerIp: String?
+    var tunnelPeerSubnetMask: String?
+    var tunnelPeerReachable: Bool = false
+    var overrideTunnelPeerReachable: Bool = false
+    var remoteReachable: Bool = false
+
+    func makeBinding() -> ConnectionConfigBinding {
+        ConnectionConfigBinding(
+            setTunnelIfaceIp: { [weak self] val in
+                self?.lock.withLock { self?.tunnelIfaceIp = val }
+            },
+            setTunnelPeerIp: { [weak self] val in
+                self?.lock.withLock { self?.tunnelPeerIp = val }
+            },
+            setTunnelPeerSubnetMask: { [weak self] val in
+                self?.lock.withLock { self?.tunnelPeerSubnetMask = val }
+            },
+            setTunnelPeerReachable: { [weak self] val in
+                self?.lock.withLock { self?.tunnelPeerReachable = val }
+            },
+            setTunnelIfaceSubnetMask: { [weak self] val in
+                self?.lock.withLock { self?.tunnelIfaceSubnetMask = val }
+            },
+            getRemoteServerIp: { [weak self] in
+                self?.lock.withLock { self?.remoteServerIp ?? "" } ?? ""
+            },
+            setRemoteReachable: { [weak self] val in
+                self?.lock.withLock { self?.remoteReachable = val }
+            },
+            getOverrideTunnelPeerIp: { [weak self] in
+                self?.lock.withLock { self?.overridePeerIp ?? "10.7.0.2" } ?? "10.7.0.2"
+            },
+            setOverrideTunnelPeerReachable: { [weak self] val in
+                self?.lock.withLock { self?.overrideTunnelPeerReachable = val }
+            },
+            getConnectionMode: { [weak self] in
+                self?.lock.withLock { self?.mode ?? .localVPN } ?? .localVPN
+            },
+            resolveServicePort: { servicePort in
+                if servicePort.port != 0 {
+                    return servicePort
+                }
+                return ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
+            }
+        )
     }
 }
 
@@ -31,6 +89,8 @@ final class LocationManager: ObservableObject {
     @Published var statusMessage = ""
 
     private var walkTask: Task<Void, Never>?
+    private let bindingState = LocSPConnectionBindingState()
+    private var minimuxerStarted = false
 
     private var pairingFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -39,6 +99,7 @@ final class LocationManager: ObservableObject {
 
     init() {
         hasPairingFile = FileManager.default.fileExists(atPath: pairingFileURL.path)
+        Minimuxer.shared.set(MinimuxerParams(backend: .idevice))
     }
 
     func savePairingFile(from sourceURL: URL) {
@@ -54,6 +115,7 @@ final class LocationManager: ObservableObject {
                 try FileManager.default.removeItem(at: pairingFileURL)
             }
             try FileManager.default.copyItem(at: sourceURL, to: pairingFileURL)
+            minimuxerStarted = false
             hasPairingFile = true
             statusMessage = "Pairing file salvato."
         } catch {
@@ -61,16 +123,44 @@ final class LocationManager: ObservableObject {
         }
     }
 
+    private func ensureMinimuxerReady(pairingPath: String) async throws {
+        guard let pairingContent = try? String(contentsOfFile: pairingPath, encoding: .utf8),
+              !pairingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LocSPError.invalidPairingFile
+        }
+
+        await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
+
+        if !minimuxerStarted {
+            let docsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+            do {
+                try await Minimuxer.shared.core.start(
+                    pairingFile: pairingContent,
+                    mountPath: docsPath,
+                    preferred: nil
+                )
+                minimuxerStarted = true
+            } catch let mmError as MinimuxerError {
+                throw LocSPError.minimuxerFailed(Minimuxer.shared.core.describeError(mmError))
+            } catch {
+                throw LocSPError.minimuxerFailed(error.localizedDescription)
+            }
+        } else {
+            await Minimuxer.shared.network.refreshEndpoint()
+        }
+    }
+
     func startSimulation(lat: Double, lon: Double) {
         guard hasPairingFile, !isBusy else { return }
         isBusy = true
-        statusMessage = "Avvio engine Python..."
+        statusMessage = "Avvio Minimuxer e bridge..."
 
         Task {
             defer { self.isBusy = false }
             let path = pairingFileURL.path
             do {
                 await warmUpLocalNetwork(host: "10.7.0.2", port: 49152)
+                try await ensureMinimuxerReady(pairingPath: path)
                 try await PythonGPSBridge.shared.setLocation(pairingPath: path, lat: lat, lon: lon)
                 self.isSimulating = true
                 self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
@@ -90,6 +180,7 @@ final class LocationManager: ObservableObject {
             defer { self.isBusy = false }
             let path = pairingFileURL.path
             do {
+                try await ensureMinimuxerReady(pairingPath: path)
                 try await PythonGPSBridge.shared.setLocation(pairingPath: path, lat: lat, lon: lon)
                 self.isSimulating = true
                 self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
@@ -109,7 +200,15 @@ final class LocationManager: ObservableObject {
 
         Task {
             let path = pairingFileURL.path
-            await warmUpLocalNetwork(host: "10.7.0.2", port: 49152)
+            do {
+                await warmUpLocalNetwork(host: "10.7.0.2", port: 49152)
+                try await ensureMinimuxerReady(pairingPath: path)
+            } catch {
+                self.isBusy = false
+                self.statusMessage = error.localizedDescription
+                return
+            }
+
             self.isBusy = false
             self.isSimulating = true
             self.isWalkingRoute = true
@@ -163,6 +262,10 @@ final class LocationManager: ObservableObject {
         Task {
             defer { self.isBusy = false }
             try? await PythonGPSBridge.shared.clearLocation()
+            if minimuxerStarted {
+                try? await Minimuxer.shared.core.stop()
+                minimuxerStarted = false
+            }
             self.isSimulating = false
             self.currentSimulatedCoordinate = nil
             self.statusMessage = "Simulazione GPS fermata."
