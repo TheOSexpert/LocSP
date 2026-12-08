@@ -32,7 +32,7 @@ except Exception:
     _fallback_sc.build_time_vars = {}
     sys.modules[_darwin_sysconfig_name] = _fallback_sc
 
-# 2. Maschera iOS come macOS ('darwin') per evitare OSNotSupportedError
+# 2. Maschera iOS come macOS ('darwin')
 if sys.platform == "ios":
     sys.platform = "darwin"
 platform.system = lambda: "Darwin"
@@ -59,7 +59,7 @@ def _register_stub(name: str, attrs: dict = None):
     sys.modules[name] = _make_dummy_module(name, attrs)
 
 
-# 3. Stub per moduli della standard library POSIX/macOS assenti su iOS
+# 3. Stub per moduli stdlib POSIX/macOS assenti su iOS
 for _std_mod in (
     "_posixsubprocess",
     "_scproxy",
@@ -172,7 +172,6 @@ _active_legacy_sim = None
 
 
 def _run(val):
-    """Esegue automaticamente le coroutine di pymobiledevice3 v11 su un event loop persistente."""
     global _loop
     if inspect.isawaitable(val):
         if _loop is None or _loop.is_closed():
@@ -243,49 +242,54 @@ def _ensure_connected(pairing_path: str):
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
 
+    # Verifica minima delle chiavi del pairing file
+    missing_keys = [k for k in ("HostID", "HostCertificate", "HostPrivateKey") if k not in pair_record]
+    if missing_keys:
+        raise RuntimeError(f"Pairing file incompleto, chiavi mancanti: {missing_keys}")
+
+    ip = "10.7.0.2"
+    try:
+        # autopair=False evita che lockdownd chiuda bruscamente la connessione su LocalDevVPN
+        lockdown = _run(create_using_tcp(
+            hostname=ip,
+            pair_record=pair_record,
+            autopair=False,
+        ))
+        _active_lockdown = lockdown
+    except Exception as e:
+        tb_lines = [l.strip() for l in traceback.format_exc().splitlines() if "lockdown" in l or "service_connection" in l]
+        where = tb_lines[-1] if tb_lines else ""
+        raise RuntimeError(f"Lockdown {ip} fallito: {type(e).__name__}: {e} [{where}]")
+
     errors = []
-    for ip in ("10.7.0.2", "10.7.0.1"):
+    if DvtSecureSocketProxyService is not None and LocationSimulation is not None:
         try:
-            lockdown = _run(create_using_tcp(hostname=ip, pair_record=pair_record))
-            _active_lockdown = lockdown
+            dvt = DvtSecureSocketProxyService(lockdown=lockdown)
+            if hasattr(dvt, "__aenter__"):
+                _run(dvt.__aenter__())
+            elif hasattr(dvt, "perform_handshake"):
+                _run(dvt.perform_handshake())
+            loc_sim = LocationSimulation(dvt)
+            _active_dvt = dvt
+            _active_loc_sim = loc_sim
+            return
+        except Exception as dvt_err:
+            errors.append(f"DVT: {type(dvt_err).__name__}: {dvt_err}")
 
-            if DvtSecureSocketProxyService is not None and LocationSimulation is not None:
-                try:
-                    dvt = DvtSecureSocketProxyService(lockdown=lockdown)
-                    if hasattr(dvt, "__aenter__"):
-                        _run(dvt.__aenter__())
-                    elif hasattr(dvt, "perform_handshake"):
-                        _run(dvt.perform_handshake())
-                    loc_sim = LocationSimulation(dvt)
-                    _active_dvt = dvt
-                    _active_loc_sim = loc_sim
-                    return
-                except Exception as dvt_err:
-                    errors.append(f"{ip} DVT: {type(dvt_err).__name__}: {dvt_err}")
-
-            if DtSimulateLocation is not None:
-                try:
-                    leg = DtSimulateLocation(lockdown=lockdown)
-                    _active_legacy_sim = leg
-                    return
-                except Exception as leg_err:
-                    errors.append(f"{ip} Legacy: {type(leg_err).__name__}: {leg_err}")
-
-        except Exception as e:
-            errors.append(f"{ip}: {type(e).__name__}: {e}")
+    if DtSimulateLocation is not None:
+        try:
+            leg = DtSimulateLocation(lockdown=lockdown)
+            _active_legacy_sim = leg
+            return
+        except Exception as leg_err:
+            errors.append(f"Legacy: {type(leg_err).__name__}: {leg_err}")
 
     _close_all()
-    raise RuntimeError(" | ".join(errors) if errors else "Impossibile connettersi a LocalDevVPN")
+    raise RuntimeError(" | ".join(errors) if errors else "Nessun servizio GPS avviato")
 
 
 def _format_error(e: Exception) -> str:
-    tb_lines = [
-        line.strip()
-        for line in traceback.format_exc().strip().splitlines()
-        if line.strip() and not set(line.strip()).issubset({"^", "~"})
-    ]
-    hint = tb_lines[-2] if len(tb_lines) >= 2 else ""
-    return f"ERR: {type(e).__name__}: {e} ({hint})" if hint else f"ERR: {type(e).__name__}: {e}"
+    return f"ERR: {type(e).__name__}: {e}"
 
 
 def set_location(pairing_path: str, lat: float, lon: float) -> str:
