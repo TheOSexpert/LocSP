@@ -6,14 +6,16 @@ options:
 
 targets:
   LocSP:
-    # ... (lascia invariate le tue impostazioni esistenti)
-    info:
-      path: LocSP/Info.plist
-      properties:
-        # ... (lascia le altre chiavi già presenti)
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e simulare la posizione GPS."
+    type: application
+    platform: iOS
+    sources:
+      - path: LocSP
+        excludes:
+          - "Vendor/**"
+          - "PythonBundle/**"
+          - "LocSP-Bridging-Header.h"
+      - path: LocSP/PythonBundle
+        type: folder
     dependencies:
       - framework: LocSP/Vendor/Python.xcframework
         embed: true
@@ -24,6 +26,9 @@ targets:
         NSLocalNetworkUsageDescription: "LocSP necessita dell'accesso alla rete locale per comunicare con il tunnel VPN di simulazione GPS."
         NSBonjourServices:
           - "_apple-mobdev2._tcp"
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e simulare la posizione GPS."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kred.locsp
