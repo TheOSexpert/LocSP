@@ -16,7 +16,7 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v19"
+_BRIDGE_VER = "v20"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -199,6 +199,27 @@ class _DummyTunTapDevice:
     def __init__(self, *a, **kw):
         self.name = "utun0"
         self.mtu = 1500
+        self.addr = None
+        self.netmask = None
+        self.dstaddr = None
+
+    def up(self):
+        _log("_DummyTunTapDevice.up() called (no-op on iOS sandbox)")
+        return 0
+
+    def down(self):
+        _log("_DummyTunTapDevice.down() called (no-op on iOS sandbox)")
+        return 0
+
+    def write(self, data):
+        return len(data) if data is not None else 0
+
+    def read(self, size=65536):
+        return b""
+
+    def fileno(self):
+        return -1
+
     def close(self):
         pass
 
@@ -386,6 +407,22 @@ def _patch_tunnel_packet_debug():
                 raise
 
         cd_packet_cls.parse = _debug_parse
+
+    # Evita che lo start_tunnel base fallisca se il device virtuale su iOS non può alzare una utun reale
+    base_tunnel_cls = getattr(ts_mod, "Tunnel", None)
+    if base_tunnel_cls is not None and hasattr(base_tunnel_cls, "start_tunnel"):
+        orig_start_tunnel = base_tunnel_cls.start_tunnel
+
+        async def _safe_start_tunnel(self, address, mtu, interface_name=None):
+            try:
+                return await orig_start_tunnel(self, address, mtu, interface_name=interface_name)
+            except Exception as exc:
+                _log(f"Tunnel.start_tunnel note ({type(exc).__name__}: {exc}) -> continuing with virtual address={address} mtu={mtu}")
+                self.address = address
+                self.mtu = mtu
+                self.interface_name = interface_name or getattr(self.tun, "name", "utun0")
+
+        base_tunnel_cls.start_tunnel = _safe_start_tunnel
 
 
 _patch_tunnel_packet_debug()
