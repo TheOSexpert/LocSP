@@ -15,7 +15,7 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v15"
+_BRIDGE_VER = "v16"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -350,36 +350,20 @@ def _patch_tunnel_packet_debug():
     except Exception:
         return
 
-    tunnel_cls = getattr(ts_mod, "RemoteTunnel", None) or getattr(ts_mod, "Tunnel", None)
-    if tunnel_cls is None:
-        for attr_name in dir(ts_mod):
-            obj = getattr(ts_mod, attr_name)
-            if isinstance(obj, type) and hasattr(obj, "request_tunnel_establish"):
-                tunnel_cls = obj
-                break
+    cd_packet_cls = getattr(ts_mod, "CDTunnelPacket", None)
+    if cd_packet_cls is not None and hasattr(cd_packet_cls, "parse"):
+        orig_parse = cd_packet_cls.parse
 
-    if tunnel_cls is None or not hasattr(tunnel_cls, "request_tunnel_establish"):
-        return
+        @classmethod
+        def _debug_parse(cls, data, *args, **kwargs):
+            try:
+                return orig_parse(data, *args, **kwargs)
+            except TruncatedDataError as exc:
+                raw = bytes(data) if isinstance(data, (bytes, bytearray, memoryview)) else str(data).encode("utf-8", "replace")
+                _log(f"CDTunnelPacket.parse truncated ({len(raw)}B): hex={raw.hex()} repr={raw!r} err={exc}")
+                raise
 
-    orig_req = tunnel_cls.request_tunnel_establish
-
-    async def _debug_request_tunnel_establish(self, *args, **kwargs):
-        try:
-            return await orig_req(self, *args, **kwargs)
-        except TruncatedDataError as exc:
-            raw_attr = None
-            for cand in ("_last_response", "last_response", "_response", "response"):
-                if hasattr(self, cand):
-                    raw_attr = getattr(self, cand)
-                    break
-            if isinstance(raw_attr, (bytes, bytearray)):
-                _log(f"Truncated tunnel payload ({len(raw_attr)}B): hex={bytes(raw_attr).hex()} repr={raw_attr!r}")
-            else:
-                _log(f"Truncated tunnel payload: {exc}")
-            await asyncio.sleep(0.05)
-            return await orig_req(self, *args, **kwargs)
-
-    tunnel_cls.request_tunnel_establish = _debug_request_tunnel_establish
+        cd_packet_cls.parse = _debug_parse
 
 
 _patch_tunnel_packet_debug()
