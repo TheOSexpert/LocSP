@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import importlib.abc
 import importlib.machinery
+import importlib.metadata
 import inspect
 import os
 import platform
@@ -12,7 +13,20 @@ import sys
 import sysconfig
 import types
 
-_BRIDGE_VER = "v3"
+_BRIDGE_VER = "v4"
+
+# 0. Evita PackageNotFoundError quando mancano cartelle .dist-info nel bundle iOS
+_orig_metadata_version = importlib.metadata.version
+
+
+def _safe_metadata_version(distribution_name: str) -> str:
+    try:
+        return _orig_metadata_version(distribution_name)
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+importlib.metadata.version = _safe_metadata_version
 
 # 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
 _orig_platform = sys.platform
@@ -179,353 +193,10 @@ _register_stub("pytun_pmd3", {
     "IFF_TAP": 2,
     "IFF_NO_PI": 4096,
 })
+_register_stub("apple_compress", {
+    "__version__": "1.0.0",
+    "decompress": lambda data, *a, **kw: data,
+    "compress": lambda data, *a, **kw: data,
+})
 _register_stub("lzss", {
-    "__version__": "0.3.9",
-    "decompress": lambda data, *a, **kw: data,
-    "compress": lambda data, *a, **kw: data,
-})
-_register_stub("pylzss", {
-    "__version__": "0.3.9",
-    "decompress": lambda data, *a, **kw: data,
-    "compress": lambda data, *a, **kw: data,
-})
-_register_stub("lzfse", {
-    "__version__": "0.4.2",
-    "decompress": lambda data, *a, **kw: data,
-    "compress": lambda data, *a, **kw: data,
-})
-_register_stub("pylzfse", {
-    "__version__": "0.4.2",
-    "decompress": lambda data, *a, **kw: data,
-    "compress": lambda data, *a, **kw: data,
-})
-_register_stub("backports")
-_register_stub("backports.zstd", {
-    "__version__": "1.8.1",
-    "ZstdError": _DummyException,
-    "ZstdCompressor": _DummyClass,
-    "ZstdDecompressor": _DummyClass,
-    "compress": lambda data, *a, **kw: data,
-    "decompress": lambda data, *a, **kw: data,
-})
-_register_stub("qh3", {"__version__": "1.9.4"})
-_register_stub("qh3._hazmat", {"Error": _DummyException})
-_register_stub("PIL", {"__version__": "10.4.0"})
-_register_stub("PIL.Image", {"Image": _DummyClass, "open": lambda *a, **kw: None})
-_register_stub("Crypto", {"__version__": "3.20.0"})
-_register_stub("Crypto.Cipher")
-_register_stub("Crypto.Hash")
-_register_stub("Crypto.Util")
-_register_stub("Cryptodome", {"__version__": "3.20.0"})
-_register_stub("Cryptodome.Cipher")
-_register_stub("Cryptodome.Hash")
-_register_stub("Cryptodome.Util")
-_register_stub("pydantic_core", {
-    "__version__": "2.20.0",
-    "SchemaValidator": _DummyClass,
-    "ValidationError": _DummyException,
-})
-_register_stub("chardet", {
-    "__version__": "5.2.0",
-    "VERSION": "5.2.0",
-    "detect": lambda b: {"encoding": "utf-8", "confidence": 1.0},
-})
-_register_stub("wcwidth", {
-    "__version__": "0.2.13",
-    "wcwidth": lambda c: 1,
-    "wcswidth": lambda s: len(s),
-})
-_register_stub("usb", {"__version__": "1.2.1"})
-_register_stub("usb.core", {
-    "find": lambda *a, **kw: None,
-    "USBError": _DummyException,
-})
-_register_stub("usb.util", {
-    "find_descriptor": lambda *a, **kw: None,
-})
-
-
-class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    _BLOCKED_ROOTS = (
-        "PIL",
-        "Crypto",
-        "Cryptodome",
-        "qh3",
-        "lzss",
-        "pylzss",
-        "lzfse",
-        "pylzfse",
-        "pytun_pmd3",
-        "psutil",
-        "pydantic_core",
-        "chardet",
-        "sslpsk_pmd3",
-        "usb",
-    )
-
-    def find_spec(self, fullname, path, target=None):
-        if fullname.endswith(".__version__"):
-            return None
-        root = fullname.split(".", 1)[0]
-        if root in self._BLOCKED_ROOTS:
-            return importlib.machinery.ModuleSpec(fullname, self)
-        return None
-
-    def create_module(self, spec):
-        return _make_dummy_module(spec.name, {"Error": _DummyException})
-
-    def exec_module(self, module):
-        pass
-
-
-sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _IOSOptionalCExtFallback)]
-sys.meta_path.insert(0, _IOSOptionalCExtFallback())
-
-
-_loop = None
-_active_lockdown = None
-_active_tunnel_cm = None
-_active_tunnel = None
-_active_rsd = None
-_active_dvt_cm = None
-_active_dvt = None
-_active_loc_sim = None
-
-
-def _run(val):
-    global _loop
-    if inspect.isawaitable(val):
-        if _loop is None or _loop.is_closed():
-            _loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(_loop)
-        return _loop.run_until_complete(val)
-    return val
-
-
-def _close_all():
-    global _active_lockdown, _active_tunnel_cm, _active_tunnel, _active_rsd, _active_dvt_cm, _active_dvt, _active_loc_sim
-    for obj in (_active_loc_sim, _active_dvt_cm, _active_dvt, _active_rsd, _active_tunnel_cm, _active_tunnel, _active_lockdown):
-        if obj is not None:
-            try:
-                if hasattr(obj, "__aexit__"):
-                    _run(obj.__aexit__(None, None, None))
-                elif hasattr(obj, "close"):
-                    _run(obj.close())
-            except Exception:
-                pass
-    _active_loc_sim = None
-    _active_dvt = None
-    _active_dvt_cm = None
-    _active_rsd = None
-    _active_tunnel = None
-    _active_tunnel_cm = None
-    _active_lockdown = None
-
-
-def _locate_and_import_class(class_names: tuple):
-    import pymobiledevice3
-    pkg_root = os.path.dirname(pymobiledevice3.__file__)
-    patterns = [(cname, re.compile(rf"^class\s+{re.escape(cname)}\b", re.MULTILINE)) for cname in class_names]
-    last_import_err = None
-
-    for root, _, files in os.walk(pkg_root):
-        for fname in files:
-            if not fname.endswith(".py"):
-                continue
-            fpath = os.path.join(root, fname)
-            try:
-                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                    src = f.read()
-            except Exception:
-                continue
-
-            for cname, pat in patterns:
-                if pat.search(src):
-                    rel = os.path.relpath(fpath, pkg_root)
-                    mod_part = rel[:-3].replace(os.sep, ".")
-                    if mod_part.endswith(".__init__"):
-                        mod_part = mod_part[:-9]
-                    mod_name = f"pymobiledevice3.{mod_part}"
-                    try:
-                        mod = importlib.import_module(mod_name)
-                        if hasattr(mod, cname):
-                            return getattr(mod, cname)
-                    except Exception as e:
-                        last_import_err = f"{mod_name}.{cname}: {type(e).__name__}: {e}"
-
-    if last_import_err:
-        raise RuntimeError(f"Errore import {class_names}: {last_import_err}")
-    raise RuntimeError(f"Classe reale non trovata per {class_names}")
-
-
-def _open_rsd_from_tunnel(tunnel_cm):
-    global _active_tunnel_cm, _active_tunnel, _active_rsd
-    RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
-
-    if inspect.isawaitable(tunnel_cm):
-        tunnel_cm = _run(tunnel_cm)
-
-    if hasattr(tunnel_cm, "__aenter__"):
-        _active_tunnel_cm = tunnel_cm
-        tunnel_res = _run(tunnel_cm.__aenter__())
-    else:
-        tunnel_res = tunnel_cm
-    _active_tunnel = tunnel_res
-
-    if isinstance(tunnel_res, tuple) and len(tunnel_res) >= 2:
-        rsd_addr, rsd_port = tunnel_res[0], tunnel_res[1]
-    else:
-        rsd_addr = getattr(tunnel_res, "address", None) or getattr(tunnel_res, "host", None)
-        rsd_port = getattr(tunnel_res, "port", None)
-
-    if not rsd_addr or not rsd_port:
-        raise RuntimeError(f"Indirizzo RSD non valido: {rsd_addr}:{rsd_port}")
-
-    rsd = RSD((rsd_addr, int(rsd_port)))
-    if hasattr(rsd, "__aenter__"):
-        _run(rsd.__aenter__())
-    elif hasattr(rsd, "connect"):
-        _run(rsd.connect())
-    _active_rsd = rsd
-    return rsd
-
-
-def _try_remote_pairing(ip: str, pair_record: dict):
-    """Percorso stile SideStore: tenta connessione via remotepairingd (porta 49152)."""
-    with socket.create_connection((ip, 49152), timeout=2.0):
-        pass
-
-    RemotePairing = _locate_and_import_class(("RemotePairingProtocol", "RemotePairingTunnelService"))
-
-    if hasattr(RemotePairing, "create"):
-        rp = _run(RemotePairing.create(ip, 49152, pair_record=pair_record))
-    else:
-        rp = RemotePairing(ip, 49152)
-        if hasattr(rp, "connect"):
-            _run(rp.connect())
-
-    if hasattr(rp, "start_tcp_tunnel"):
-        return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
-    if hasattr(rp, "create_tcp_tunnel"):
-        return _open_rsd_from_tunnel(rp.create_tcp_tunnel())
-    raise RuntimeError("RemotePairing non espone start_tcp_tunnel")
-
-
-def _try_lockdown_rsd(ip: str, pair_record: dict):
-    """Percorso Lockdown (porta 62078) -> CoreDeviceProxy -> RSD."""
-    global _active_lockdown
-    from pymobiledevice3.lockdown import create_using_tcp
-
-    lockdown = _run(create_using_tcp(
-        hostname=ip,
-        pair_record=pair_record,
-        autopair=False,
-    ))
-    _active_lockdown = lockdown
-
-    CoreDeviceProxy = _locate_and_import_class(("CoreDeviceProxy",))
-    if hasattr(CoreDeviceProxy, "create"):
-        proxy = _run(CoreDeviceProxy.create(lockdown))
-    else:
-        proxy = CoreDeviceProxy(lockdown)
-        if hasattr(proxy, "connect"):
-            _run(proxy.connect())
-
-    if hasattr(proxy, "start_tcp_tunnel"):
-        return _open_rsd_from_tunnel(proxy.start_tcp_tunnel())
-    if hasattr(proxy, "create_tcp_tunnel"):
-        return _open_rsd_from_tunnel(proxy.create_tcp_tunnel())
-    raise RuntimeError("CoreDeviceProxy non supporta start_tcp_tunnel")
-
-
-def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
-    global _active_dvt_cm
-    dvt_obj = DvtCls(service_provider)
-    if hasattr(dvt_obj, "__aenter__"):
-        _active_dvt_cm = dvt_obj
-        dvt = _run(dvt_obj.__aenter__())
-    else:
-        dvt = dvt_obj
-        if hasattr(dvt, "connect"):
-            _run(dvt.connect())
-        elif hasattr(dvt, "perform_handshake"):
-            _run(dvt.perform_handshake())
-
-    loc_sim = LocationSimulation(dvt)
-    if hasattr(loc_sim, "__aenter__"):
-        loc_sim = _run(loc_sim.__aenter__())
-    return dvt, loc_sim
-
-
-def _ensure_connected(pairing_path: str):
-    global _active_dvt, _active_loc_sim
-
-    if _active_loc_sim is not None:
-        return
-
-    DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
-    LocationSimulation = _locate_and_import_class(("LocationSimulation",))
-
-    with open(pairing_path, "rb") as f:
-        pair_record = plistlib.load(f)
-
-    missing_keys = [k for k in ("HostID", "HostCertificate", "HostPrivateKey") if k not in pair_record]
-    if missing_keys:
-        raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
-
-    errors = []
-    for ip in ("10.7.0.1", "10.7.0.2"):
-        # 1. Metodo SideStore (RemotePairing su porta 49152)
-        try:
-            rsd = _try_remote_pairing(ip, pair_record)
-            dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
-            _active_dvt = dvt
-            _active_loc_sim = loc_sim
-            return
-        except Exception as e:
-            errors.append(f"{ip}:49152 ({type(e).__name__}: {e})")
-            _close_all()
-
-        # 2. Metodo Lockdown (62078) -> CoreDeviceProxy -> RSD
-        try:
-            rsd = _try_lockdown_rsd(ip, pair_record)
-            dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
-            _active_dvt = dvt
-            _active_loc_sim = loc_sim
-            return
-        except Exception as e:
-            errors.append(f"{ip}:62078 ({type(e).__name__}: {e})")
-            _close_all()
-
-    raise RuntimeError(" | ".join(errors))
-
-
-def set_location(pairing_path: str, lat: float, lon: float) -> str:
-    try:
-        _ensure_connected(pairing_path)
-        if _active_loc_sim is not None:
-            if hasattr(_active_loc_sim, "set"):
-                _run(_active_loc_sim.set(lat, lon))
-            elif hasattr(_active_loc_sim, "simulate_location"):
-                _run(_active_loc_sim.simulate_location(lat, lon))
-            else:
-                return f"ERR [{_BRIDGE_VER}]: Metodo set/simulate_location non trovato"
-            return "OK"
-        return f"ERR [{_BRIDGE_VER}]: Nessuna sessione GPS attiva"
-    except Exception as e:
-        _close_all()
-        return f"ERR [{_BRIDGE_VER}]: {type(e).__name__}: {e}"
-
-
-def clear_location() -> str:
-    try:
-        if _active_loc_sim is not None:
-            if hasattr(_active_loc_sim, "clear"):
-                _run(_active_loc_sim.clear())
-            elif hasattr(_active_loc_sim, "stop"):
-                _run(_active_loc_sim.stop())
-        _close_all()
-        return "OK"
-    except Exception as e:
-        _close_all()
-        return f"ERR [{_BRIDGE_VER}]: {type(e).__name__}: {e}"
+    "__version__": "
