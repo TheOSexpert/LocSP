@@ -6,6 +6,7 @@ import inspect
 import os
 import platform
 import plistlib
+import re
 import socket
 import struct
 import sys
@@ -166,8 +167,10 @@ if not any(isinstance(f, _IOSOptionalCExtFallback) for f in sys.meta_path):
 
 _loop = None
 _active_lockdown = None
+_active_tunnel_cm = None
 _active_tunnel = None
 _active_rsd = None
+_active_dvt_cm = None
 _active_dvt = None
 _active_loc_sim = None
 
@@ -183,8 +186,8 @@ def _run(val):
 
 
 def _close_all():
-    global _active_lockdown, _active_tunnel, _active_rsd, _active_dvt, _active_loc_sim
-    for obj in (_active_loc_sim, _active_dvt, _active_rsd, _active_tunnel, _active_lockdown):
+    global _active_lockdown, _active_tunnel_cm, _active_tunnel, _active_rsd, _active_dvt_cm, _active_dvt, _active_loc_sim
+    for obj in (_active_loc_sim, _active_dvt_cm, _active_dvt, _active_rsd, _active_tunnel_cm, _active_tunnel, _active_lockdown):
         if obj is not None:
             try:
                 if hasattr(obj, "__aexit__"):
@@ -195,8 +198,10 @@ def _close_all():
                 pass
     _active_loc_sim = None
     _active_dvt = None
+    _active_dvt_cm = None
     _active_rsd = None
     _active_tunnel = None
+    _active_tunnel_cm = None
     _active_lockdown = None
 
 
@@ -233,11 +238,11 @@ def _probe_query_type(ip: str, port: int = 62078) -> tuple:
 
 
 def _locate_and_import_class(class_names: tuple):
+    """Trova la definizione top-level reale di una classe in pymobiledevice3 e verifica hasattr."""
     import pymobiledevice3
     pkg_root = os.path.dirname(pymobiledevice3.__file__)
-
-    found_mod_name = None
-    found_cls_name = None
+    patterns = [(cname, re.compile(rf"^class\s+{re.escape(cname)}\b", re.MULTILINE)) for cname in class_names]
+    last_import_err = None
 
     for root, _, files in os.walk(pkg_root):
         for fname in files:
@@ -250,53 +255,66 @@ def _locate_and_import_class(class_names: tuple):
             except Exception:
                 continue
 
-            for cname in class_names:
-                if f"class {cname}(" in src or f"class {cname}:" in src:
+            for cname, pat in patterns:
+                if pat.search(src):
                     rel = os.path.relpath(fpath, pkg_root)
                     mod_part = rel[:-3].replace(os.sep, ".")
                     if mod_part.endswith(".__init__"):
                         mod_part = mod_part[:-9]
-                    found_mod_name = f"pymobiledevice3.{mod_part}"
-                    found_cls_name = cname
-                    break
-            if found_mod_name:
-                break
-        if found_mod_name:
-            break
+                    mod_name = f"pymobiledevice3.{mod_part}"
+                    try:
+                        mod = importlib.import_module(mod_name)
+                        if hasattr(mod, cname):
+                            return getattr(mod, cname)
+                    except Exception as e:
+                        last_import_err = f"{mod_name}.{cname}: {type(e).__name__}: {e}"
 
-    if not found_mod_name:
-        raise RuntimeError(f"Definizione non trovata nei sorgenti per {class_names}")
-
-    mod = importlib.import_module(found_mod_name)
-    return getattr(mod, found_cls_name)
+    if last_import_err:
+        raise RuntimeError(f"Errore import {class_names}: {last_import_err}")
+    raise RuntimeError(f"Classe reale non trovata per {class_names}")
 
 
 def _start_rsd_over_core_device_proxy(lockdown):
-    global _active_tunnel, _active_rsd
+    global _active_tunnel_cm, _active_tunnel, _active_rsd
 
     CoreDeviceProxy = _locate_and_import_class(("CoreDeviceProxy",))
     RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
 
-    proxy = CoreDeviceProxy(lockdown)
+    if hasattr(CoreDeviceProxy, "create"):
+        proxy = _run(CoreDeviceProxy.create(lockdown))
+    else:
+        proxy = CoreDeviceProxy(lockdown)
+        if hasattr(proxy, "connect"):
+            _run(proxy.connect())
     _active_tunnel = proxy
 
     if hasattr(proxy, "start_tcp_tunnel"):
-        tunnel_res = _run(proxy.start_tcp_tunnel())
+        tunnel_cm = proxy.start_tcp_tunnel()
     elif hasattr(proxy, "create_tcp_tunnel"):
-        tunnel_res = _run(proxy.create_tcp_tunnel())
+        tunnel_cm = proxy.create_tcp_tunnel()
     else:
         raise RuntimeError("CoreDeviceProxy non supporta start_tcp_tunnel")
 
-    if hasattr(tunnel_res, "__aenter__"):
-        tunnel_res = _run(tunnel_res.__aenter__())
+    if inspect.isawaitable(tunnel_cm):
+        tunnel_cm = _run(tunnel_cm)
+
+    if hasattr(tunnel_cm, "__aenter__"):
+        _active_tunnel_cm = tunnel_cm
+        tunnel_res = _run(tunnel_cm.__aenter__())
+    else:
+        tunnel_res = tunnel_cm
     _active_tunnel = tunnel_res
 
-    rsd_addr = getattr(tunnel_res, "address", None)
-    rsd_port = getattr(tunnel_res, "port", None)
+    if isinstance(tunnel_res, tuple) and len(tunnel_res) >= 2:
+        rsd_addr, rsd_port = tunnel_res[0], tunnel_res[1]
+    else:
+        rsd_addr = getattr(tunnel_res, "address", None) or getattr(tunnel_res, "host", None)
+        rsd_port = getattr(tunnel_res, "port", None)
+
     if not rsd_addr or not rsd_port:
         raise RuntimeError(f"Indirizzo RSD non valido: {rsd_addr}:{rsd_port}")
 
-    rsd = RSD((rsd_addr, rsd_port))
+    rsd = RSD((rsd_addr, int(rsd_port)))
     if hasattr(rsd, "__aenter__"):
         _run(rsd.__aenter__())
     elif hasattr(rsd, "connect"):
@@ -306,11 +324,17 @@ def _start_rsd_over_core_device_proxy(lockdown):
 
 
 def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
-    dvt = DvtCls(service_provider)
-    if hasattr(dvt, "__aenter__"):
-        dvt = _run(dvt.__aenter__())
-    elif hasattr(dvt, "perform_handshake"):
-        _run(dvt.perform_handshake())
+    global _active_dvt_cm
+    dvt_obj = DvtCls(service_provider)
+    if hasattr(dvt_obj, "__aenter__"):
+        _active_dvt_cm = dvt_obj
+        dvt = _run(dvt_obj.__aenter__())
+    else:
+        dvt = dvt_obj
+        if hasattr(dvt, "connect"):
+            _run(dvt.connect())
+        elif hasattr(dvt, "perform_handshake"):
+            _run(dvt.perform_handshake())
 
     loc_sim = LocationSimulation(dvt)
     if hasattr(loc_sim, "__aenter__"):
@@ -326,7 +350,7 @@ def _ensure_connected(pairing_path: str):
 
     from pymobiledevice3.lockdown import create_using_tcp
 
-    DvtCls = _locate_and_import_class(("DvtProvider", "DvtSecureSocketProxyService", "RemoteServer"))
+    DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
     LocationSimulation = _locate_and_import_class(("LocationSimulation",))
 
     with open(pairing_path, "rb") as f:
@@ -365,7 +389,7 @@ def _ensure_connected(pairing_path: str):
 
     errors = []
 
-    # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DvtProvider -> LocationSimulation
+    # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DVT -> LocationSimulation
     try:
         rsd = _start_rsd_over_core_device_proxy(lockdown)
         dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
@@ -382,30 +406,4 @@ def _ensure_connected(pairing_path: str):
         _active_loc_sim = loc_sim
         return
     except Exception as dvt_err:
-        errors.append(f"DVT: {type(dvt_err).__name__}: {dvt_err}")
-
-    _close_all()
-    raise RuntimeError(" | ".join(errors))
-
-
-def set_location(pairing_path: str, lat: float, lon: float) -> str:
-    try:
-        _ensure_connected(pairing_path)
-        if _active_loc_sim is not None:
-            _run(_active_loc_sim.set(lat, lon))
-            return "OK"
-        return "ERR: Nessuna sessione GPS attiva"
-    except Exception as e:
-        _close_all()
-        return f"ERR: {type(e).__name__}: {e}"
-
-
-def clear_location() -> str:
-    try:
-        if _active_loc_sim is not None:
-            _run(_active_loc_sim.clear())
-        _close_all()
-        return "OK"
-    except Exception as e:
-        _close_all()
-        return f"ERR: {type(e).__name__}: {e}"
+        errors.append(f"DVT: {type(d
