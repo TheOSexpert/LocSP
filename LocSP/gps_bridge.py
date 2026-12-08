@@ -216,6 +216,17 @@ def _get_local_wifi_ip():
         return None
 
 
+def _trigger_local_network_prompt():
+    """Forza la comparsa del popup iOS 'Rete locale' inviando un pacchetto UDP multicast mDNS."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.sendto(b"\x00", ("224.0.0.251", 5353))
+        s.close()
+    except Exception:
+        pass
+
+
 def _probe_query_type(ip: str, port: int = 62078) -> tuple:
     try:
         with socket.create_connection((ip, port), timeout=2.5) as s:
@@ -364,6 +375,8 @@ def _ensure_connected(pairing_path: str):
     wifi_ip = _get_local_wifi_ip()
     if wifi_ip and wifi_ip not in candidate_ips:
         candidate_ips.append(wifi_ip)
+
+    _trigger_local_network_prompt()
 
     probe_errors = []
     working_ip = None
