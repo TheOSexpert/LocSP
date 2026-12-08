@@ -15,7 +15,7 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v16"
+_BRIDGE_VER = "v17"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -343,6 +343,16 @@ sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _IOSOptionalCE
 sys.meta_path.insert(0, _IOSOptionalCExtFallback())
 
 
+def _describe_tls_alert(raw: bytes) -> str:
+    if len(raw) >= 7 and raw[0] == 0x15:
+        ver_maj, ver_min = raw[1], raw[2]
+        length = int.from_bytes(raw[3:5], "big")
+        level = raw[5]
+        desc = raw[6]
+        return f"TLS Alert ver=({ver_maj},{ver_min}) len={length} level={level} desc={desc} (0x{desc:02x})"
+    return ""
+
+
 def _patch_tunnel_packet_debug():
     try:
         from pymobiledevice3.remote import tunnel_service as ts_mod
@@ -360,7 +370,9 @@ def _patch_tunnel_packet_debug():
                 return orig_parse(data, *args, **kwargs)
             except TruncatedDataError as exc:
                 raw = bytes(data) if isinstance(data, (bytes, bytearray, memoryview)) else str(data).encode("utf-8", "replace")
-                _log(f"CDTunnelPacket.parse truncated ({len(raw)}B): hex={raw.hex()} repr={raw!r} err={exc}")
+                alert_info = _describe_tls_alert(raw)
+                extra = f" | {alert_info}" if alert_info else ""
+                _log(f"CDTunnelPacket.parse truncated ({len(raw)}B): hex={raw.hex()} repr={raw!r}{extra} | err={exc}")
                 raise
 
         cd_packet_cls.parse = _debug_parse
@@ -552,6 +564,10 @@ def _try_remote_pairing(ip: str, remote_record: dict):
     _inject_remote_pairing_record(rp, remote_record)
 
     try:
+        try:
+            _log("SOURCE start_tcp_tunnel:\n" + inspect.getsource(rp.start_tcp_tunnel))
+        except Exception:
+            pass
         _run(rp.connect(autopair=False))
         _log("rp.connect() OK -> starting TCP tunnel")
         return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
