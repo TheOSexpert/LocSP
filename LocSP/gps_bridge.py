@@ -10,14 +10,19 @@ import os
 import platform
 import plistlib
 import re
+import ssl
 import sys
 import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v17"
+_BRIDGE_VER = "v18"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
+
+
+class TLSHandshakeAlertError(RuntimeError):
+    pass
 
 
 def _patch_asyncio_ssl_hostname():
@@ -366,13 +371,15 @@ def _patch_tunnel_packet_debug():
 
         @classmethod
         def _debug_parse(cls, data, *args, **kwargs):
+            raw = bytes(data) if isinstance(data, (bytes, bytearray, memoryview)) else str(data).encode("utf-8", "replace")
+            alert_info = _describe_tls_alert(raw)
+            if alert_info:
+                _log(f"Received {alert_info} instead of CDTunnelPacket: hex={raw.hex()}")
+                raise TLSHandshakeAlertError(f"{alert_info} (sslpsk_pmd3 stubbed on Python {sys.version.split()[0]})")
             try:
                 return orig_parse(data, *args, **kwargs)
             except TruncatedDataError as exc:
-                raw = bytes(data) if isinstance(data, (bytes, bytearray, memoryview)) else str(data).encode("utf-8", "replace")
-                alert_info = _describe_tls_alert(raw)
-                extra = f" | {alert_info}" if alert_info else ""
-                _log(f"CDTunnelPacket.parse truncated ({len(raw)}B): hex={raw.hex()} repr={raw!r}{extra} | err={exc}")
+                _log(f"CDTunnelPacket.parse truncated ({len(raw)}B): hex={raw.hex()} repr={raw!r} | err={exc}")
                 raise
 
         cd_packet_cls.parse = _debug_parse
@@ -558,26 +565,22 @@ def _try_remote_pairing(ip: str, remote_record: dict):
     ))
 
     _log(f"Trying {RemotePairing.__name__} on {ip}:49152 with remote_identifier={_REMOTE_ID}")
+    _log(
+        f"SSL runtime info: py={sys.version.split()[0]} openssl={ssl.OPENSSL_VERSION} "
+        f"has_psk_cb={hasattr(ssl.SSLContext, 'set_psk_client_callback')}"
+    )
     rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=49152, connect_timeout=4.0)
     _active_rp = rp
 
     _inject_remote_pairing_record(rp, remote_record)
 
     try:
-        try:
-            _log("SOURCE start_tcp_tunnel:\n" + inspect.getsource(rp.start_tcp_tunnel))
-        except Exception:
-            pass
         _run(rp.connect(autopair=False))
         _log("rp.connect() OK -> starting TCP tunnel")
         return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
     except Exception as e:
         _log(f"ERROR RemotePairing {ip}:49152 -> {type(e).__name__}: {e}")
         _log("TRACEBACK:\n" + traceback.format_exc())
-        try:
-            _log("SOURCE _init_client_server_main_encryption_keys:\n" + inspect.getsource(rp._init_client_server_main_encryption_keys))
-        except Exception:
-            pass
         raise RuntimeError(f"{ip}:49152 {type(e).__name__}: {e}{_short_tb(e)}")
 
 
