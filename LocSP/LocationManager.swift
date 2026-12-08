@@ -205,7 +205,7 @@ final class LocationManager: ObservableObject {
     }
 }
 
-// MARK: - Bridge CPython con PyConfig (iOS / LiveContainer safe)
+// MARK: - Bridge CPython con PyConfig (Python 3.13+ / iOS / LiveContainer safe)
 final class PythonGPSBridge: @unchecked Sendable {
     static let shared = PythonGPSBridge()
     private let queue = DispatchQueue(label: "locsp.python.runtime")
@@ -213,6 +213,18 @@ final class PythonGPSBridge: @unchecked Sendable {
     private var bridgeModule: UnsafeMutablePointer<PyObject>?
 
     private init() {}
+
+    private func resolveStdlibPath(in pythonBundle: String, fileManager fm: FileManager) -> String {
+        let preferred = "\(pythonBundle)/python3.13"
+        if fm.fileExists(atPath: "\(preferred)/encodings") {
+            return preferred
+        }
+        if let entries = try? fm.contentsOfDirectory(atPath: pythonBundle),
+           let detected = entries.first(where: { $0.hasPrefix("python3.") && fm.fileExists(atPath: "\(pythonBundle)/\($0)/encodings") }) {
+            return "\(pythonBundle)/\(detected)"
+        }
+        return preferred
+    }
 
     private func initializeIfNeeded() throws {
         if isInitialized { return }
@@ -224,14 +236,14 @@ final class PythonGPSBridge: @unchecked Sendable {
         let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
         let frameworksPath = Bundle.main.privateFrameworksPath ?? "\(Bundle.main.bundlePath)/Frameworks"
         let pythonBundle = "\(resourcePath)/PythonBundle"
-        let stdlib = "\(pythonBundle)/python3.11"
+        let fm = FileManager.default
+        let stdlib = resolveStdlibPath(in: pythonBundle, fileManager: fm)
         let libDynload = "\(stdlib)/lib-dynload"
         let sitePackages = "\(pythonBundle)/site-packages"
-        let fm = FileManager.default
 
         guard fm.fileExists(atPath: "\(stdlib)/encodings") else {
-            let sub = (try? fm.contentsOfDirectory(atPath: stdlib))?.prefix(8).joined(separator: ",") ?? "vuota"
-            throw LocSPError.pythonInitFailed("encodings mancante in python3.11 (\(sub))")
+            let sub = (try? fm.contentsOfDirectory(atPath: pythonBundle))?.prefix(8).joined(separator: ",") ?? "vuota"
+            throw LocSPError.pythonInitFailed("encodings mancante in \(stdlib) (PythonBundle: \(sub))")
         }
 
         let tmpDir = NSTemporaryDirectory()
