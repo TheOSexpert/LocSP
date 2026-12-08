@@ -15,7 +15,7 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v14"
+_BRIDGE_VER = "v15"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -343,6 +343,48 @@ sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _IOSOptionalCE
 sys.meta_path.insert(0, _IOSOptionalCExtFallback())
 
 
+def _patch_tunnel_packet_debug():
+    try:
+        from pymobiledevice3.remote import tunnel_service as ts_mod
+        from bytestruct.exceptions import TruncatedDataError
+    except Exception:
+        return
+
+    tunnel_cls = getattr(ts_mod, "RemoteTunnel", None) or getattr(ts_mod, "Tunnel", None)
+    if tunnel_cls is None:
+        for attr_name in dir(ts_mod):
+            obj = getattr(ts_mod, attr_name)
+            if isinstance(obj, type) and hasattr(obj, "request_tunnel_establish"):
+                tunnel_cls = obj
+                break
+
+    if tunnel_cls is None or not hasattr(tunnel_cls, "request_tunnel_establish"):
+        return
+
+    orig_req = tunnel_cls.request_tunnel_establish
+
+    async def _debug_request_tunnel_establish(self, *args, **kwargs):
+        try:
+            return await orig_req(self, *args, **kwargs)
+        except TruncatedDataError as exc:
+            raw_attr = None
+            for cand in ("_last_response", "last_response", "_response", "response"):
+                if hasattr(self, cand):
+                    raw_attr = getattr(self, cand)
+                    break
+            if isinstance(raw_attr, (bytes, bytearray)):
+                _log(f"Truncated tunnel payload ({len(raw_attr)}B): hex={bytes(raw_attr).hex()} repr={raw_attr!r}")
+            else:
+                _log(f"Truncated tunnel payload: {exc}")
+            await asyncio.sleep(0.05)
+            return await orig_req(self, *args, **kwargs)
+
+    tunnel_cls.request_tunnel_establish = _debug_request_tunnel_establish
+
+
+_patch_tunnel_packet_debug()
+
+
 _loop = None
 _active_rp = None
 _active_tunnel_cm = None
@@ -577,19 +619,6 @@ def _generate_host_id(hostname: str = None) -> str:
 
 
 def _candidate_host_identifiers(pairing_path: str, remote_record: dict) -> list:
-    """
-    Lista di (etichetta, host_identifier) da provare nel pair-verify.
-
-    Il telefono ha registrato l'host con un identificatore preciso. pymobiledevice3 lo
-    ricava dall'hostname di chi ha creato il pairing: uuid3(DNS, hostname).upper().
-    Su iPhone platform.node() e' diverso da quello del computer, quindi senza
-    'host_identifier' nel record il telefono rifiuta la verifica (ConnectionTerminatedError
-    da _validate_pairing). Ordine di preferenza:
-      1. 'host_identifier' dentro remote_pairing.plist (soluzione consigliata)
-      2. host_identifier.txt  (un identificatore per riga) accanto a pairingFile.plist
-      3. host_hostnames.txt   (un hostname del computer per riga) -> convertito in identificatore
-      4. identificatore di default di questo dispositivo (comportamento precedente)
-    """
     base_dir = os.path.dirname(os.path.abspath(pairing_path))
     found = []
 
@@ -641,8 +670,6 @@ def _ensure_connected(pairing_path: str):
             msg = str(e)
             errors.append(f"[{label}] {msg}")
             _log(f"Tentativo [{label}] fallito: {msg}")
-            # Solo un rifiuto del pair-verify ha senso ritentare con un altro identificatore;
-            # altri errori (rete, DVT, ...) non dipendono dall'identificatore.
             if "ConnectionTerminatedError" not in msg:
                 raise RuntimeError(msg)
 
