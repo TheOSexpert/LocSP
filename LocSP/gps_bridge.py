@@ -1,6 +1,8 @@
+import asyncio
 import importlib
 import importlib.abc
 import importlib.machinery
+import inspect
 import os
 import pkgutil
 import platform
@@ -11,7 +13,6 @@ import traceback
 import types
 
 # 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
-#    e registra l'alias _sysconfigdata__darwin_<multiarch> -> _sysconfigdata__ios_<multiarch>
 _orig_platform = sys.platform
 _multiarch = getattr(sys.implementation, "_multiarch", "arm64-iphoneos")
 _abiflags = getattr(sys, "abiflags", "")
@@ -31,7 +32,7 @@ except Exception:
     _fallback_sc.build_time_vars = {}
     sys.modules[_darwin_sysconfig_name] = _fallback_sc
 
-# 2. Maschera iOS come macOS ('darwin') per evitare OSNotSupportedError in pymobiledevice3
+# 2. Maschera iOS come macOS ('darwin') per evitare OSNotSupportedError
 if sys.platform == "ios":
     sys.platform = "darwin"
 platform.system = lambda: "Darwin"
@@ -58,7 +59,7 @@ def _register_stub(name: str, attrs: dict = None):
     sys.modules[name] = _make_dummy_module(name, attrs)
 
 
-# 3. Stub per moduli della standard library POSIX/macOS assenti o vietati su iOS
+# 3. Stub per moduli della standard library POSIX/macOS assenti su iOS
 for _std_mod in (
     "_posixsubprocess",
     "_scproxy",
@@ -133,7 +134,6 @@ _register_stub("chardet", {
 _register_stub("wcwidth", {"__version__": "0.2.13", "wcwidth": lambda c: 1, "wcswidth": lambda s: len(s)})
 
 
-# 5. Catch-all import hook sicuro per sottomoduli C opzionali non critici
 class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     _BLOCKED_PREFIXES = (
         "PIL.",
@@ -164,10 +164,22 @@ if not any(isinstance(f, _IOSOptionalCExtFallback) for f in sys.meta_path):
     sys.meta_path.append(_IOSOptionalCExtFallback())
 
 
+_loop = None
 _active_lockdown = None
 _active_dvt = None
 _active_loc_sim = None
 _active_legacy_sim = None
+
+
+def _run(val):
+    """Esegue automaticamente le coroutine di pymobiledevice3 v11 su un event loop persistente."""
+    global _loop
+    if inspect.isawaitable(val):
+        if _loop is None or _loop.is_closed():
+            _loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(_loop)
+        return _loop.run_until_complete(val)
+    return val
 
 
 def _close_all():
@@ -176,7 +188,7 @@ def _close_all():
         if obj is not None:
             try:
                 if hasattr(obj, "close"):
-                    obj.close()
+                    _run(obj.close())
             except Exception:
                 pass
     _active_loc_sim = None
@@ -231,23 +243,25 @@ def _ensure_connected(pairing_path: str):
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
 
-    last_err = None
+    errors = []
     for ip in ("10.7.0.2", "10.7.0.1"):
         try:
-            lockdown = create_using_tcp(hostname=ip, pair_record=pair_record)
+            lockdown = _run(create_using_tcp(hostname=ip, pair_record=pair_record))
             _active_lockdown = lockdown
 
             if DvtSecureSocketProxyService is not None and LocationSimulation is not None:
                 try:
                     dvt = DvtSecureSocketProxyService(lockdown=lockdown)
-                    if hasattr(dvt, "perform_handshake"):
-                        dvt.perform_handshake()
+                    if hasattr(dvt, "__aenter__"):
+                        _run(dvt.__aenter__())
+                    elif hasattr(dvt, "perform_handshake"):
+                        _run(dvt.perform_handshake())
                     loc_sim = LocationSimulation(dvt)
                     _active_dvt = dvt
                     _active_loc_sim = loc_sim
                     return
                 except Exception as dvt_err:
-                    last_err = f"{ip} DVT: {dvt_err}"
+                    errors.append(f"{ip} DVT: {type(dvt_err).__name__}: {dvt_err}")
 
             if DtSimulateLocation is not None:
                 try:
@@ -255,13 +269,13 @@ def _ensure_connected(pairing_path: str):
                     _active_legacy_sim = leg
                     return
                 except Exception as leg_err:
-                    last_err = f"{ip} Legacy: {leg_err}"
+                    errors.append(f"{ip} Legacy: {type(leg_err).__name__}: {leg_err}")
 
         except Exception as e:
-            last_err = f"{ip}: {e}"
+            errors.append(f"{ip}: {type(e).__name__}: {e}")
 
     _close_all()
-    raise RuntimeError(last_err or "Impossibile connettersi a LocalDevVPN")
+    raise RuntimeError(" | ".join(errors) if errors else "Impossibile connettersi a LocalDevVPN")
 
 
 def _format_error(e: Exception) -> str:
@@ -278,10 +292,10 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
     try:
         _ensure_connected(pairing_path)
         if _active_loc_sim is not None:
-            _active_loc_sim.set(lat, lon)
+            _run(_active_loc_sim.set(lat, lon))
             return "OK"
         if _active_legacy_sim is not None:
-            _active_legacy_sim.set(lat, lon)
+            _run(_active_legacy_sim.set(lat, lon))
             return "OK"
         return "ERR: Nessuna sessione attiva"
     except Exception as e:
@@ -292,9 +306,9 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
 def clear_location() -> str:
     try:
         if _active_loc_sim is not None:
-            _active_loc_sim.clear()
+            _run(_active_loc_sim.clear())
         if _active_legacy_sim is not None:
-            _active_legacy_sim.clear()
+            _run(_active_legacy_sim.clear())
         _close_all()
         return "OK"
     except Exception as e:
