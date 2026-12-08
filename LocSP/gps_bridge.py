@@ -4,7 +4,6 @@ import importlib.abc
 import importlib.machinery
 import inspect
 import os
-import pkgutil
 import platform
 import plistlib
 import socket
@@ -212,7 +211,6 @@ def _get_local_wifi_ip():
 
 
 def _probe_query_type(ip: str, port: int = 62078) -> tuple:
-    """Verifica se lockdownd risponde a QueryType prima di avviare pymobiledevice3."""
     try:
         with socket.create_connection((ip, port), timeout=2.5) as s:
             payload = plistlib.dumps({"Request": "QueryType"})
@@ -233,51 +231,56 @@ def _probe_query_type(ip: str, port: int = 62078) -> tuple:
         return False, f"{type(e).__name__}: {e}"
 
 
-def _find_class_in_pmd3(class_name: str):
+def _locate_and_import_class(class_names: tuple):
+    """Cerca il file .py che definisce la classe in pymobiledevice3 e la importa senza nascondere errori."""
     import pymobiledevice3
-    candidates = [
-        "pymobiledevice3.remote.core_device_tunnel_service",
-        "pymobiledevice3.remote.remote_service_discovery",
-        "pymobiledevice3.services.core_device_proxy",
-        "pymobiledevice3.dvt.dvt_secure_socket_proxy",
-        "pymobiledevice3.dvt.instruments.location_simulation",
-        "pymobiledevice3.services.dvt.dvt_secure_socket_proxy",
-        "pymobiledevice3.services.dvt.instruments.location_simulation",
-        "pymobiledevice3.services.dvt.remote_server",
-        "pymobiledevice3.services.remote_server",
-    ]
-    for mod_name in candidates:
-        try:
-            mod = importlib.import_module(mod_name)
-            if hasattr(mod, class_name):
-                return getattr(mod, class_name)
-        except Exception:
-            pass
+    pkg_root = os.path.dirname(pymobiledevice3.__file__)
 
-    for _, mod_name, _ in pkgutil.walk_packages(pymobiledevice3.__path__, "pymobiledevice3."):
-        if any(k in mod_name for k in ("dvt", "location", "remote_server", "core_device", "remote_service_discovery")):
+    found_mod_name = None
+    found_cls_name = None
+
+    for root, _, files in os.walk(pkg_root):
+        for fname in files:
+            if not fname.endswith(".py"):
+                continue
+            fpath = os.path.join(root, fname)
             try:
-                mod = importlib.import_module(mod_name)
-                if hasattr(mod, class_name):
-                    return getattr(mod, class_name)
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    src = f.read()
             except Exception:
-                pass
-    return None
+                continue
+
+            for cname in class_names:
+                if f"class {cname}(" in src or f"class {cname}:" in src:
+                    rel = os.path.relpath(fpath, pkg_root)
+                    mod_part = rel[:-3].replace(os.sep, ".")
+                    if mod_part.endswith(".__init__"):
+                        mod_part = mod_part[:-9]
+                    found_mod_name = f"pymobiledevice3.{mod_part}"
+                    found_cls_name = cname
+                    break
+            if found_mod_name:
+                break
+        if found_mod_name:
+            break
+
+    if not found_mod_name:
+        raise RuntimeError(f"Definizione non trovata nei sorgenti per {class_names}")
+
+    # Importa esplicitamente: se fallisce, l'errore reale viene propagato in chiaro
+    mod = importlib.import_module(found_mod_name)
+    return getattr(mod, found_cls_name)
 
 
 def _start_rsd_over_core_device_proxy(lockdown):
-    """Apre il tunnel userspace CoreDeviceProxy -> RSD (richiesto su iOS 17+ / 27.1)."""
     global _active_tunnel, _active_rsd
 
-    CoreDeviceProxy = _find_class_in_pmd3("CoreDeviceProxy")
-    RSD = _find_class_in_pmd3("RemoteServiceDiscoveryService")
-    if CoreDeviceProxy is None or RSD is None:
-        raise RuntimeError("CoreDeviceProxy o RemoteServiceDiscoveryService non trovati")
+    CoreDeviceProxy = _locate_and_import_class(("CoreDeviceProxy",))
+    RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
 
     proxy = CoreDeviceProxy(lockdown)
     _active_tunnel = proxy
 
-    # Avvia tunnel TCP userspace (senza bisogno di utun/root su iOS)
     if hasattr(proxy, "start_tcp_tunnel"):
         tunnel_res = _run(proxy.start_tcp_tunnel())
     elif hasattr(proxy, "create_tcp_tunnel"):
@@ -311,11 +314,8 @@ def _ensure_connected(pairing_path: str):
 
     from pymobiledevice3.lockdown import create_using_tcp
 
-    DvtSecureSocketProxyService = _find_class_in_pmd3("DvtSecureSocketProxyService") or _find_class_in_pmd3("RemoteServer")
-    LocationSimulation = _find_class_in_pmd3("LocationSimulation")
-
-    if DvtSecureSocketProxyService is None or LocationSimulation is None:
-        raise RuntimeError("Classi DVT/LocationSimulation non trovate in pymobiledevice3")
+    DvtCls = _locate_and_import_class(("DvtSecureSocketProxyService", "RemoteServer"))
+    LocationSimulation = _locate_and_import_class(("LocationSimulation",))
 
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
@@ -324,7 +324,6 @@ def _ensure_connected(pairing_path: str):
     if missing_keys:
         raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
 
-    # Lista IP candidati: LocalDevVPN (10.7.0.1 / 10.7.0.2) + IP Wi-Fi locale
     candidate_ips = ["10.7.0.1", "10.7.0.2"]
     wifi_ip = _get_local_wifi_ip()
     if wifi_ip and wifi_ip not in candidate_ips:
@@ -357,7 +356,7 @@ def _ensure_connected(pairing_path: str):
     # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DVT -> LocationSimulation
     try:
         rsd = _start_rsd_over_core_device_proxy(lockdown)
-        dvt = DvtSecureSocketProxyService(lockdown=rsd)
+        dvt = DvtCls(lockdown=rsd)
         if hasattr(dvt, "__aenter__"):
             _run(dvt.__aenter__())
         elif hasattr(dvt, "perform_handshake"):
@@ -371,7 +370,7 @@ def _ensure_connected(pairing_path: str):
 
     # Percorso 2 (Fallback diretto su lockdown)
     try:
-        dvt = DvtSecureSocketProxyService(lockdown=lockdown)
+        dvt = DvtCls(lockdown=lockdown)
         if hasattr(dvt, "__aenter__"):
             _run(dvt.__aenter__())
         elif hasattr(dvt, "perform_handshake"):
