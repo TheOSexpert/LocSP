@@ -24,16 +24,11 @@ jobs:
       - name: Prepare Minimuxer dependency
         run: |
           set -e
-          mkdir -p "$GITHUB_WORKSPACE/Dependencies"
-          if [ ! -d "$GITHUB_WORKSPACE/Dependencies/Minimuxer" ]; then
-            if [ -f "$GITHUB_WORKSPACE/minimuxer-f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb.zip" ]; then
-              unzip -q "$GITHUB_WORKSPACE/minimuxer-f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb.zip" -d /tmp/mm_extract
-              mv /tmp/mm_extract/minimuxer-* "$GITHUB_WORKSPACE/Dependencies/Minimuxer"
-            else
-              echo "ERRORE: Dependencies/Minimuxer e archivio minimuxer zip non trovati!"
-              exit 1
-            fi
+          if [ ! -f "$GITHUB_WORKSPACE/Dependencies/Minimuxer/Package.swift" ]; then
+            echo "ERRORE: Dependencies/Minimuxer/Package.swift non trovato!"
+            exit 1
           fi
+          echo "Minimuxer trovato in $GITHUB_WORKSPACE/Dependencies/Minimuxer"
 
       - name: Setup BeeWare Python.xcframework & pymobiledevice3 (Python 3.13)
         run: |
@@ -43,7 +38,7 @@ jobs:
 
           ASSET_URL=$(curl -fsSL "https://api.github.com/repos/beeware/Python-Apple-support/releases" \
             | python3 -c "
-          import sys, json, re
+          import sys, json
           releases = json.load(sys.stdin)
           for rel in releases:
               for asset in rel.get('assets', []):
@@ -64,6 +59,61 @@ jobs:
           curl -fL "$ASSET_URL" -o /tmp/python-ios.tar.gz
           mkdir -p /tmp/py_support
           tar -xzf /tmp/python-ios.tar.gz -C /tmp/py_support
+
+          XC_PATH=$(find /tmp/py_support -type d -name "Python.xcframework" | head -n 1)
+          if [ -n "$XC_PATH" ]; then
+            cp -R "$XC_PATH" "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework"
+          else
+            FW_PATH=$(find /tmp/py_support -type d -name "Python.framework" | grep -i "arm64" | grep -v "simulator" | head -n 1)
+            HDR_PATH=$(find /tmp/py_support -type d -name "Headers" | head -n 1)
+            if [ -n "$FW_PATH" ]; then
+              xcodebuild -create-xcframework \
+                -framework "$FW_PATH" \
+                ${HDR_PATH:+-headers "$HDR_PATH"} \
+                -output "$GITHUB_WORKSPACE/LocSP/Vendor/Python.xcframework"
+            else
+              echo "ERRORE: Né Python.xcframework né Python.framework trovati!"
+              exit 1
+            fi
+          fi
+
+          ENC_INIT=$(find /tmp/py_support -path "*/python3.13/encodings/__init__.py" | head -n 1)
+          if [ -z "$ENC_INIT" ]; then
+            echo "ERRORE: encodings/__init__.py per python3.13 non trovato!"
+            exit 1
+          fi
+          STDLIB_PATH=$(dirname "$(dirname "$ENC_INIT")")
+          cp -R "$STDLIB_PATH" "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.13"
+
+          DYNLOAD_SRC=$(find /tmp/py_support -type d -name "lib-dynload" | grep -v "simulator" | head -n 1)
+          if [ -n "$DYNLOAD_SRC" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.13/lib-dynload"
+            cp -R "$DYNLOAD_SRC/"* "$GITHUB_WORKSPACE/LocSP/PythonBundle/python3.13/lib-dynload/"
+          fi
+
+          PY_HOST="$(command -v python3.13 || command -v python3)"
+          "$PY_HOST" -m pip install --upgrade pip
+
+          "$PY_HOST" -m pip install \
+            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --prefer-binary \
+            pymobiledevice3
+
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -type f \( -name "*.so" -o -name "*.dylib" \) -delete
+
+          "$PY_HOST" -m pip install \
+            --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
+            --upgrade \
+            --extra-index-url https://pypi.anaconda.org/beeware/simple \
+            --only-binary=:all: \
+            --platform ios_13_0_arm64_iphoneos \
+            --python-version 3.13 \
+            --implementation cp \
+            --abi cp313 \
+            cryptography cffi pycparser || true
+
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+          find "$GITHUB_WORKSPACE/LocSP/PythonBundle" -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
 
       - name: Generate Xcode Project
         run: xcodegen generate
