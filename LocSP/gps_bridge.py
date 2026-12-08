@@ -435,6 +435,7 @@ _active_rsd = None
 _active_dvt_cm = None
 _active_dvt = None
 _active_loc_sim = None
+_active_endpoint = None
 
 
 def _run(val):
@@ -448,7 +449,7 @@ def _run(val):
 
 
 def _close_all():
-    global _active_rp, _active_tunnel_cm, _active_tunnel, _active_rsd, _active_dvt_cm, _active_dvt, _active_loc_sim
+    global _active_rp, _active_tunnel_cm, _active_tunnel, _active_rsd, _active_dvt_cm, _active_dvt, _active_loc_sim, _active_endpoint
     for obj in (_active_loc_sim, _active_dvt_cm, _active_dvt, _active_rsd, _active_tunnel_cm, _active_tunnel, _active_rp):
         if obj is not None:
             try:
@@ -465,6 +466,7 @@ def _close_all():
     _active_tunnel = None
     _active_tunnel_cm = None
     _active_rp = None
+    _active_endpoint = None
 
 
 def _locate_and_import_class(class_names: tuple, allow_abstract: bool = False):
@@ -560,7 +562,7 @@ async def _connect_rsd_with_timeout(RSD, host: str, port: int, timeout: float = 
     return rsd
 
 
-def _open_rsd_from_tunnel(tunnel_cm, fallback_host: str = "10.7.0.2"):
+def _open_rsd_from_tunnel(tunnel_cm, fallback_host: str = None):
     global _active_tunnel_cm, _active_tunnel, _active_rsd
     RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
 
@@ -612,20 +614,20 @@ def _short_tb(exc: Exception) -> str:
     return f" @{fname}:{last.lineno}({last.name})"
 
 
-def _try_remote_pairing(ip: str, remote_record: dict):
-    """Connessione RemotePairing su 10.7.0.2:49152 con record Ed25519 iniettato."""
+def _try_remote_pairing(ip: str, port: int, remote_record: dict):
+    """Apre RemotePairing verso l'endpoint individuato da Minimuxer."""
     global _active_rp
     RemotePairing = _locate_and_import_class((
         "RemotePairingTunnelService",
         "RemotePairingTcpTunnelService",
     ))
 
-    _log(f"Trying {RemotePairing.__name__} on {ip}:49152 with remote_identifier={_REMOTE_ID}")
+    _log(f"Trying {RemotePairing.__name__} on {ip}:{port} with remote_identifier={_REMOTE_ID}")
     _log(
         f"SSL runtime info: py={sys.version.split()[0]} openssl={ssl.OPENSSL_VERSION} "
         f"has_psk_cb={hasattr(ssl.SSLContext, 'set_psk_client_callback')}"
     )
-    rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=49152, connect_timeout=4.0)
+    rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=int(port), connect_timeout=4.0)
     _active_rp = rp
 
     _inject_remote_pairing_record(rp, remote_record)
@@ -635,9 +637,9 @@ def _try_remote_pairing(ip: str, remote_record: dict):
         _log("rp.connect() OK -> starting TCP tunnel")
         return _open_rsd_from_tunnel(rp.start_tcp_tunnel(), fallback_host=ip)
     except Exception as e:
-        _log(f"ERROR RemotePairing {ip}:49152 -> {type(e).__name__}: {e}")
+        _log(f"ERROR RemotePairing {ip}:{port} -> {type(e).__name__}: {e}")
         _log("TRACEBACK:\n" + traceback.format_exc())
-        raise RuntimeError(f"{ip}:49152 {type(e).__name__}: {e}{_short_tb(e)}")
+        raise RuntimeError(f"{ip}:{port} {type(e).__name__}: {e}{_short_tb(e)}")
 
 
 def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
@@ -697,11 +699,15 @@ def _candidate_host_identifiers(pairing_path: str, remote_record: dict) -> list:
     return found
 
 
-def _ensure_connected(pairing_path: str):
-    global _active_dvt, _active_loc_sim
+def _ensure_connected(pairing_path: str, device_ip: str, remote_pairing_port: int):
+    global _active_dvt, _active_loc_sim, _active_endpoint
 
-    if _active_loc_sim is not None:
+    endpoint = (str(device_ip), int(remote_pairing_port))
+    if _active_loc_sim is not None and _active_endpoint == endpoint:
         return
+    if _active_loc_sim is not None:
+        _log(f"Minimuxer endpoint changed: {_active_endpoint} -> {endpoint}; reconnecting GPS session")
+        _close_all()
 
     remote_record = _load_remote_pairing_record(pairing_path)
     DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
@@ -718,11 +724,12 @@ def _ensure_connected(pairing_path: str):
         record["host_identifier"] = ident
         _log(f"--- Pair-verify con host_identifier [{label}] {ident}")
         try:
-            rsd = _try_remote_pairing("10.7.0.2", record)
+            rsd = _try_remote_pairing(device_ip, remote_pairing_port, record)
             dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
             _active_dvt = dvt
             _active_loc_sim = loc_sim
-            _log(f"Connesso con host_identifier [{label}] {ident}")
+            _active_endpoint = endpoint
+            _log(f"Connesso con host_identifier [{label}] {ident} via {endpoint[0]}:{endpoint[1]}")
             return
         except Exception as e:
             _close_all()
@@ -739,11 +746,19 @@ def _ensure_connected(pairing_path: str):
     )
 
 
-def set_location(pairing_path: str, lat: float, lon: float) -> str:
+def set_location(
+    pairing_path: str,
+    lat: float,
+    lon: float,
+    device_ip: str,
+    remote_pairing_port: int,
+) -> str:
     _init_log(pairing_path)
     _log(f"=== set_location({lat}, {lon}) ===")
     try:
-        _ensure_connected(pairing_path)
+        if not device_ip:
+            raise RuntimeError("Minimuxer non ha fornito l'IP del dispositivo")
+        _ensure_connected(pairing_path, device_ip, int(remote_pairing_port))
         if _active_loc_sim is not None:
             if hasattr(_active_loc_sim, "set"):
                 _run(_active_loc_sim.set(lat, lon))

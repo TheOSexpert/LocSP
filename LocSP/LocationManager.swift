@@ -1,7 +1,6 @@
 import Foundation
 import CoreLocation
 import Combine
-import Network
 import Minimuxer
 
 enum LocSPError: LocalizedError {
@@ -27,8 +26,9 @@ enum LocSPError: LocalizedError {
 private final class LocSPConnectionBindingState: @unchecked Sendable {
     private let lock = NSLock()
     var mode: DeviceConnectionMode = .localVPN
-    var overridePeerIp: String = "10.7.0.2"
-    var remoteServerIp: String = ""
+    // Match SideStore: an empty override lets Minimuxer discover the VPN peer.
+    var overridePeerIp: String = UserDefaults.standard.string(forKey: "TunnelOverridePeerIp") ?? ""
+    var remoteServerIp: String = UserDefaults.standard.string(forKey: "RemoteServerIp") ?? "10.7.0.1"
     var tunnelIfaceIp: String?
     var tunnelIfaceSubnetMask: String?
     var tunnelPeerIp: String?
@@ -36,6 +36,19 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
     var tunnelPeerReachable: Bool = false
     var overrideTunnelPeerReachable: Bool = false
     var remoteReachable: Bool = false
+
+    func resolvedPeerIP() -> String? {
+        lock.withLock {
+            let override = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !override.isEmpty, overrideTunnelPeerReachable {
+                return override
+            }
+            if tunnelPeerReachable {
+                return tunnelPeerIp
+            }
+            return nil
+        }
+    }
 
     func makeBinding() -> ConnectionConfigBinding {
         ConnectionConfigBinding(
@@ -61,7 +74,7 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
                 self?.lock.withLock { self?.remoteReachable = val }
             },
             getOverrideTunnelPeerIp: { [weak self] in
-                self?.lock.withLock { self?.overridePeerIp ?? "10.7.0.2" } ?? "10.7.0.2"
+                self?.lock.withLock { self?.overridePeerIp ?? "" } ?? ""
             },
             setOverrideTunnelPeerReachable: { [weak self] val in
                 self?.lock.withLock { self?.overrideTunnelPeerReachable = val }
@@ -91,6 +104,7 @@ final class LocationManager: ObservableObject {
     private var walkTask: Task<Void, Never>?
     private let bindingState = LocSPConnectionBindingState()
     private var minimuxerStarted = false
+    private var activeGPSEndpoint: (host: String, port: UInt16)?
 
     private var pairingFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -123,7 +137,7 @@ final class LocationManager: ObservableObject {
         }
     }
 
-    private func ensureMinimuxerReady(pairingPath: String) async throws {
+    private func ensureMinimuxerReady(pairingPath: String) async throws -> (host: String, port: UInt16) {
         guard let pairingContent = try? String(contentsOfFile: pairingPath, encoding: .utf8),
               !pairingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LocSPError.invalidPairingFile
@@ -145,23 +159,53 @@ final class LocationManager: ObservableObject {
             } catch {
                 throw LocSPError.minimuxerFailed(error.localizedDescription)
             }
-        } else {
-            await Minimuxer.shared.network.refreshEndpoint()
         }
+
+        // Same readiness gate used by SideStore: do not start the GPS bridge
+        // unless Minimuxer confirms that the VPN peer and pairing are usable.
+        // Give Network.framework a short window to publish the VPN path after start().
+        var readinessFailure = "Minimuxer non risulta pronto."
+        for attempt in 0..<8 {
+            await Minimuxer.shared.network.refreshEndpoint()
+            switch await Minimuxer.shared.core.isReady(withNetworkCheck: true) {
+            case .success(true):
+                guard let peerIP = bindingState.resolvedPeerIP(), !peerIP.isEmpty else {
+                    throw LocSPError.minimuxerFailed(
+                        "Minimuxer è pronto ma non ha fornito un IP peer utilizzabile."
+                    )
+                }
+                let remotePairingPort = Minimuxer.shared.gateway.servicePort
+                guard remotePairingPort > 0 else {
+                    throw LocSPError.minimuxerFailed("Porta RemotePairing non valida.")
+                }
+                return (peerIP, remotePairingPort)
+            case .success(false):
+                readinessFailure = "Minimuxer non risulta pronto."
+            case .failure(let error):
+                readinessFailure = Minimuxer.shared.core.describeError(error)
+            }
+
+            if attempt < 7 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        throw LocSPError.minimuxerFailed(readinessFailure)
     }
 
     func startSimulation(lat: Double, lon: Double) {
         guard hasPairingFile, !isBusy else { return }
         isBusy = true
-        statusMessage = "Avvio Minimuxer e bridge..."
+        statusMessage = "Verifica connessione Minimuxer e avvio GPS..."
 
         Task {
             defer { self.isBusy = false }
             let path = pairingFileURL.path
             do {
-                await warmUpLocalNetwork(host: "10.7.0.2", port: 49152)
-                try await ensureMinimuxerReady(pairingPath: path)
-                try await PythonGPSBridge.shared.setLocation(pairingPath: path, lat: lat, lon: lon)
+                let endpoint = try await ensureMinimuxerReady(pairingPath: path)
+                try await PythonGPSBridge.shared.setLocation(
+                    pairingPath: path, lat: lat, lon: lon,
+                    host: endpoint.host, port: endpoint.port
+                )
                 self.isSimulating = true
                 self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                 self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
@@ -180,8 +224,11 @@ final class LocationManager: ObservableObject {
             defer { self.isBusy = false }
             let path = pairingFileURL.path
             do {
-                try await ensureMinimuxerReady(pairingPath: path)
-                try await PythonGPSBridge.shared.setLocation(pairingPath: path, lat: lat, lon: lon)
+                let endpoint = try await ensureMinimuxerReady(pairingPath: path)
+                try await PythonGPSBridge.shared.setLocation(
+                    pairingPath: path, lat: lat, lon: lon,
+                    host: endpoint.host, port: endpoint.port
+                )
                 self.isSimulating = true
                 self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                 self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
@@ -201,8 +248,8 @@ final class LocationManager: ObservableObject {
         Task {
             let path = pairingFileURL.path
             do {
-                await warmUpLocalNetwork(host: "10.7.0.2", port: 49152)
-                try await ensureMinimuxerReady(pairingPath: path)
+                let endpoint = try await ensureMinimuxerReady(pairingPath: path)
+                self.activeGPSEndpoint = endpoint
             } catch {
                 self.isBusy = false
                 self.statusMessage = error.localizedDescription
@@ -212,6 +259,12 @@ final class LocationManager: ObservableObject {
             self.isBusy = false
             self.isSimulating = true
             self.isWalkingRoute = true
+            guard let endpoint = self.activeGPSEndpoint else {
+                self.isWalkingRoute = false
+                self.isSimulating = false
+                self.statusMessage = "Endpoint GPS non disponibile."
+                return
+            }
 
             walkTask = Task {
                 var index = 0
@@ -221,7 +274,9 @@ final class LocationManager: ObservableObject {
                         try await PythonGPSBridge.shared.setLocation(
                             pairingPath: path,
                             lat: coord.latitude,
-                            lon: coord.longitude
+                            lon: coord.longitude,
+                            host: endpoint.host,
+                            port: endpoint.port
                         )
                         self.currentSimulatedCoordinate = coord
                         self.statusMessage = String(format: "In cammino: %.5f, %.5f", coord.latitude, coord.longitude)
@@ -272,40 +327,6 @@ final class LocationManager: ObservableObject {
         }
     }
 
-    private func warmUpLocalNetwork(host: String, port: UInt16) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let endpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host(host),
-                port: NWEndpoint.Port(rawValue: port)!
-            )
-            let params = NWParameters.tcp
-            params.includePeerToPeer = true
-            let conn = NWConnection(to: endpoint, using: params)
-            let queue = DispatchQueue(label: "locsp.nw.warmup")
-            var resumed = false
-
-            let finish = {
-                guard !resumed else { return }
-                resumed = true
-                conn.cancel()
-                continuation.resume()
-            }
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready, .failed, .waiting:
-                    finish()
-                default:
-                    break
-                }
-            }
-
-            conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 1.0) {
-                finish()
-            }
-        }
-    }
 }
 
 // MARK: - Bridge CPython con PyConfig (Python 3.13+ / iOS / LiveContainer safe)
@@ -408,7 +429,13 @@ final class PythonGPSBridge: @unchecked Sendable {
         return desc
     }
 
-    func setLocation(pairingPath: String, lat: Double, lon: Double) async throws {
+    func setLocation(
+        pairingPath: String,
+        lat: Double,
+        lon: Double,
+        host: String,
+        port: UInt16
+    ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
@@ -419,10 +446,12 @@ final class PythonGPSBridge: @unchecked Sendable {
                     }
                     defer { Py_DecRef(funcObj) }
 
-                    guard let args = PyTuple_New(3),
+                    guard let args = PyTuple_New(5),
                           let arg0 = PyUnicode_FromString(pairingPath),
                           let arg1 = PyFloat_FromDouble(lat),
-                          let arg2 = PyFloat_FromDouble(lon) else {
+                          let arg2 = PyFloat_FromDouble(lon),
+                          let arg3 = PyUnicode_FromString(host),
+                          let arg4 = PyLong_FromLong(Int(port)) else {
                         throw LocSPError.pythonInitFailed("Errore creazione argomenti")
                     }
                     defer { Py_DecRef(args) }
@@ -430,6 +459,8 @@ final class PythonGPSBridge: @unchecked Sendable {
                     PyTuple_SetItem(args, 0, arg0)
                     PyTuple_SetItem(args, 1, arg1)
                     PyTuple_SetItem(args, 2, arg2)
+                    PyTuple_SetItem(args, 3, arg3)
+                    PyTuple_SetItem(args, 4, arg4)
 
                     guard let res = PyObject_CallObject(funcObj, args) else {
                         let pyErr = self.fetchPythonError()
