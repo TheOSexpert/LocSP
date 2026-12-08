@@ -13,7 +13,7 @@ import sys
 import sysconfig
 import types
 
-_BRIDGE_VER = "v4"
+_BRIDGE_VER = "v5"
 
 # 0. Evita PackageNotFoundError quando mancano cartelle .dist-info nel bundle iOS
 _orig_metadata_version = importlib.metadata.version
@@ -58,34 +58,46 @@ class _DummyException(Exception):
     pass
 
 
-class _DummyMeta(type):
-    def __getattr__(cls, name):
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        return _DummyClass
-
-
-class _DummyClass(metaclass=_DummyMeta):
+class _DummyObject:
+    """Oggetto stub universale: supporta attributi, chiamate, typing ed ereditarietà senza conflitti di metaclasse."""
     def __init__(self, *a, **kw):
         pass
 
     def __getattr__(self, name):
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        return _DummyClass
+        return _DUMMY_OBJ
 
     def __call__(self, *a, **kw):
-        return self
+        return _DUMMY_OBJ
 
     def __iter__(self):
         return iter(())
+
+    def __bool__(self):
+        return False
+
+    def __getitem__(self, item):
+        return _DUMMY_OBJ
+
+    def __or__(self, other):
+        return _DUMMY_OBJ
+
+    def __ror__(self, other):
+        return _DUMMY_OBJ
+
+    def __mro_entries__(self, bases):
+        return (object,)
+
+
+_DUMMY_OBJ = _DummyObject()
 
 
 class _DummyModule(types.ModuleType):
     def __getattr__(self, name):
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        return _DummyClass
+        return _DUMMY_OBJ
 
 
 class _DummyTunTapDevice:
@@ -222,15 +234,15 @@ _register_stub("backports")
 _register_stub("backports.zstd", {
     "__version__": "1.8.1",
     "ZstdError": _DummyException,
-    "ZstdCompressor": _DummyClass,
-    "ZstdDecompressor": _DummyClass,
+    "ZstdCompressor": _DUMMY_OBJ,
+    "ZstdDecompressor": _DUMMY_OBJ,
     "compress": lambda data, *a, **kw: data,
     "decompress": lambda data, *a, **kw: data,
 })
 _register_stub("qh3", {"__version__": "1.9.4"})
 _register_stub("qh3._hazmat", {"Error": _DummyException})
 _register_stub("PIL", {"__version__": "10.4.0"})
-_register_stub("PIL.Image", {"Image": _DummyClass, "open": lambda *a, **kw: None})
+_register_stub("PIL.Image", {"Image": _DUMMY_OBJ, "open": lambda *a, **kw: None})
 _register_stub("Crypto", {"__version__": "3.20.0"})
 _register_stub("Crypto.Cipher")
 _register_stub("Crypto.Hash")
@@ -241,7 +253,7 @@ _register_stub("Cryptodome.Hash")
 _register_stub("Cryptodome.Util")
 _register_stub("pydantic_core", {
     "__version__": "2.20.0",
-    "SchemaValidator": _DummyClass,
+    "SchemaValidator": _DUMMY_OBJ,
     "ValidationError": _DummyException,
 })
 _register_stub("chardet", {
