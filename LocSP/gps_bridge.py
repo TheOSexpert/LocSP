@@ -168,9 +168,10 @@ if not any(isinstance(f, _IOSOptionalCExtFallback) for f in sys.meta_path):
 
 _loop = None
 _active_lockdown = None
+_active_tunnel = None
+_active_rsd = None
 _active_dvt = None
 _active_loc_sim = None
-_active_legacy_sim = None
 
 
 def _run(val):
@@ -184,8 +185,8 @@ def _run(val):
 
 
 def _close_all():
-    global _active_lockdown, _active_dvt, _active_loc_sim, _active_legacy_sim
-    for obj in (_active_loc_sim, _active_dvt, _active_legacy_sim, _active_lockdown):
+    global _active_lockdown, _active_tunnel, _active_rsd, _active_dvt, _active_loc_sim
+    for obj in (_active_loc_sim, _active_dvt, _active_rsd, _active_tunnel, _active_lockdown):
         if obj is not None:
             try:
                 if hasattr(obj, "close"):
@@ -194,19 +195,31 @@ def _close_all():
                 pass
     _active_loc_sim = None
     _active_dvt = None
-    _active_legacy_sim = None
+    _active_rsd = None
+    _active_tunnel = None
     _active_lockdown = None
 
 
-def _probe_query_type(ip: str, port: int = 62078) -> str:
-    """Test rapido diretto su lockdownd per distinguere blocco VPN da errore pairing/TLS."""
+def _get_local_wifi_ip():
     try:
-        with socket.create_connection((ip, port), timeout=3.0) as s:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return None
+
+
+def _probe_query_type(ip: str, port: int = 62078) -> tuple:
+    """Verifica se lockdownd risponde a QueryType prima di avviare pymobiledevice3."""
+    try:
+        with socket.create_connection((ip, port), timeout=2.5) as s:
             payload = plistlib.dumps({"Request": "QueryType"})
             s.sendall(struct.pack(">I", len(payload)) + payload)
             hdr = s.recv(4)
             if len(hdr) < 4:
-                return f"EOF su QueryType (ricevuti {len(hdr)} byte)"
+                return False, "EOF"
             length = struct.unpack(">I", hdr)[0]
             data = b""
             while len(data) < length:
@@ -215,22 +228,23 @@ def _probe_query_type(ip: str, port: int = 62078) -> str:
                     break
                 data += chunk
             resp = plistlib.loads(data)
-            return f"QueryType OK ({resp.get('Type', resp)})"
+            return True, resp.get("Type", "OK")
     except Exception as e:
-        return f"QueryType ERR ({type(e).__name__}: {e})"
+        return False, f"{type(e).__name__}: {e}"
 
 
 def _find_class_in_pmd3(class_name: str):
     import pymobiledevice3
     candidates = [
+        "pymobiledevice3.remote.core_device_tunnel_service",
+        "pymobiledevice3.remote.remote_service_discovery",
+        "pymobiledevice3.services.core_device_proxy",
         "pymobiledevice3.dvt.dvt_secure_socket_proxy",
         "pymobiledevice3.dvt.instruments.location_simulation",
         "pymobiledevice3.services.dvt.dvt_secure_socket_proxy",
         "pymobiledevice3.services.dvt.instruments.location_simulation",
-        "pymobiledevice3.services.dvt.instruments.dvt_provider",
         "pymobiledevice3.services.dvt.remote_server",
         "pymobiledevice3.services.remote_server",
-        "pymobiledevice3.services.simulate_location",
     ]
     for mod_name in candidates:
         try:
@@ -241,7 +255,7 @@ def _find_class_in_pmd3(class_name: str):
             pass
 
     for _, mod_name, _ in pkgutil.walk_packages(pymobiledevice3.__path__, "pymobiledevice3."):
-        if any(k in mod_name for k in ("dvt", "location", "remote_server", "simulate")):
+        if any(k in mod_name for k in ("dvt", "location", "remote_server", "core_device", "remote_service_discovery")):
             try:
                 mod = importlib.import_module(mod_name)
                 if hasattr(mod, class_name):
@@ -251,68 +265,126 @@ def _find_class_in_pmd3(class_name: str):
     return None
 
 
-def _ensure_connected(pairing_path: str):
-    global _active_lockdown, _active_dvt, _active_loc_sim, _active_legacy_sim
+def _start_rsd_over_core_device_proxy(lockdown):
+    """Apre il tunnel userspace CoreDeviceProxy -> RSD (richiesto su iOS 17+ / 27.1)."""
+    global _active_tunnel, _active_rsd
 
-    if _active_loc_sim is not None or _active_legacy_sim is not None:
+    CoreDeviceProxy = _find_class_in_pmd3("CoreDeviceProxy")
+    RSD = _find_class_in_pmd3("RemoteServiceDiscoveryService")
+    if CoreDeviceProxy is None or RSD is None:
+        raise RuntimeError("CoreDeviceProxy o RemoteServiceDiscoveryService non trovati")
+
+    proxy = CoreDeviceProxy(lockdown)
+    _active_tunnel = proxy
+
+    # Avvia tunnel TCP userspace (senza bisogno di utun/root su iOS)
+    if hasattr(proxy, "start_tcp_tunnel"):
+        tunnel_res = _run(proxy.start_tcp_tunnel())
+    elif hasattr(proxy, "create_tcp_tunnel"):
+        tunnel_res = _run(proxy.create_tcp_tunnel())
+    else:
+        raise RuntimeError("CoreDeviceProxy non supporta start_tcp_tunnel")
+
+    if hasattr(tunnel_res, "__aenter__"):
+        tunnel_res = _run(tunnel_res.__aenter__())
+    _active_tunnel = tunnel_res
+
+    rsd_addr = getattr(tunnel_res, "address", None)
+    rsd_port = getattr(tunnel_res, "port", None)
+    if not rsd_addr or not rsd_port:
+        raise RuntimeError(f"Indirizzo RSD non valido: {rsd_addr}:{rsd_port}")
+
+    rsd = RSD((rsd_addr, rsd_port))
+    if hasattr(rsd, "connect"):
+        _run(rsd.connect())
+    elif hasattr(rsd, "__aenter__"):
+        _run(rsd.__aenter__())
+    _active_rsd = rsd
+    return rsd
+
+
+def _ensure_connected(pairing_path: str):
+    global _active_lockdown, _active_dvt, _active_loc_sim
+
+    if _active_loc_sim is not None:
         return
 
     from pymobiledevice3.lockdown import create_using_tcp
 
     DvtSecureSocketProxyService = _find_class_in_pmd3("DvtSecureSocketProxyService") or _find_class_in_pmd3("RemoteServer")
     LocationSimulation = _find_class_in_pmd3("LocationSimulation")
-    DtSimulateLocation = _find_class_in_pmd3("DtSimulateLocation")
+
+    if DvtSecureSocketProxyService is None or LocationSimulation is None:
+        raise RuntimeError("Classi DVT/LocationSimulation non trovate in pymobiledevice3")
 
     with open(pairing_path, "rb") as f:
         pair_record = plistlib.load(f)
 
     missing_keys = [k for k in ("HostID", "HostCertificate", "HostPrivateKey") if k not in pair_record]
     if missing_keys:
-        raise RuntimeError(f"Pairing file incompleto, chiavi mancanti: {missing_keys}")
+        raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
 
-    ip = "10.7.0.2"
+    # Lista IP candidati: LocalDevVPN (10.7.0.1 / 10.7.0.2) + IP Wi-Fi locale
+    candidate_ips = ["10.7.0.1", "10.7.0.2"]
+    wifi_ip = _get_local_wifi_ip()
+    if wifi_ip and wifi_ip not in candidate_ips:
+        candidate_ips.append(wifi_ip)
+
+    probe_errors = []
+    working_ip = None
+    for ip in candidate_ips:
+        ok, info = _probe_query_type(ip)
+        if ok:
+            working_ip = ip
+            break
+        probe_errors.append(f"{ip} ({info})")
+
+    if working_ip is None:
+        raise RuntimeError("Nessun lockdownd raggiungibile: " + " | ".join(probe_errors))
+
     try:
         lockdown = _run(create_using_tcp(
-            hostname=ip,
+            hostname=working_ip,
             pair_record=pair_record,
             autopair=False,
         ))
         _active_lockdown = lockdown
     except Exception as e:
-        frames = traceback.extract_tb(e.__traceback__)
-        chain = " -> ".join(f"{os.path.basename(f.filename)}:{f.name}" for f in frames[-4:])
-        probe = _probe_query_type(ip)
-        raise RuntimeError(f"Lockdown {ip}: {type(e).__name__} | {chain} | {probe}")
+        raise RuntimeError(f"Lockdown {working_ip} fallito: {type(e).__name__}: {e}")
 
     errors = []
-    if DvtSecureSocketProxyService is not None and LocationSimulation is not None:
-        try:
-            dvt = DvtSecureSocketProxyService(lockdown=lockdown)
-            if hasattr(dvt, "__aenter__"):
-                _run(dvt.__aenter__())
-            elif hasattr(dvt, "perform_handshake"):
-                _run(dvt.perform_handshake())
-            loc_sim = LocationSimulation(dvt)
-            _active_dvt = dvt
-            _active_loc_sim = loc_sim
-            return
-        except Exception as dvt_err:
-            errors.append(f"DVT: {type(dvt_err).__name__}: {dvt_err}")
 
-    if DtSimulateLocation is not None:
-        try:
-            leg = DtSimulateLocation(lockdown=lockdown)
-            _active_legacy_sim = leg
-            return
-        except Exception as leg_err:
-            errors.append(f"Legacy: {type(leg_err).__name__}: {leg_err}")
+    # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DVT -> LocationSimulation
+    try:
+        rsd = _start_rsd_over_core_device_proxy(lockdown)
+        dvt = DvtSecureSocketProxyService(lockdown=rsd)
+        if hasattr(dvt, "__aenter__"):
+            _run(dvt.__aenter__())
+        elif hasattr(dvt, "perform_handshake"):
+            _run(dvt.perform_handshake())
+        loc_sim = LocationSimulation(dvt)
+        _active_dvt = dvt
+        _active_loc_sim = loc_sim
+        return
+    except Exception as rsd_err:
+        errors.append(f"RSD: {type(rsd_err).__name__}: {rsd_err}")
+
+    # Percorso 2 (Fallback diretto su lockdown)
+    try:
+        dvt = DvtSecureSocketProxyService(lockdown=lockdown)
+        if hasattr(dvt, "__aenter__"):
+            _run(dvt.__aenter__())
+        elif hasattr(dvt, "perform_handshake"):
+            _run(dvt.perform_handshake())
+        loc_sim = LocationSimulation(dvt)
+        _active_dvt = dvt
+        _active_loc_sim = loc_sim
+        return
+    except Exception as dvt_err:
+        errors.append(f"DVT: {type(dvt_err).__name__}: {dvt_err}")
 
     _close_all()
-    raise RuntimeError(" | ".join(errors) if errors else "Nessun servizio GPS avviato")
-
-
-def _format_error(e: Exception) -> str:
-    return f"ERR: {type(e).__name__}: {e}"
+    raise RuntimeError(" | ".join(errors))
 
 
 def set_location(pairing_path: str, lat: float, lon: float) -> str:
@@ -321,23 +393,18 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
         if _active_loc_sim is not None:
             _run(_active_loc_sim.set(lat, lon))
             return "OK"
-        if _active_legacy_sim is not None:
-            _run(_active_legacy_sim.set(lat, lon))
-            return "OK"
-        return "ERR: Nessuna sessione attiva"
+        return "ERR: Nessuna sessione GPS attiva"
     except Exception as e:
         _close_all()
-        return _format_error(e)
+        return f"ERR: {type(e).__name__}: {e}"
 
 
 def clear_location() -> str:
     try:
         if _active_loc_sim is not None:
             _run(_active_loc_sim.clear())
-        if _active_legacy_sim is not None:
-            _run(_active_legacy_sim.clear())
         _close_all()
         return "OK"
     except Exception as e:
         _close_all()
-        return _format_error(e)
+        return f"ERR: {type(e).__name__}: {e}"
