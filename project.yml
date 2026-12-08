@@ -4,6 +4,10 @@ options:
   deploymentTarget:
     iOS: "17.0"
 
+packages:
+  Minimuxer:
+    path: Dependencies/Minimuxer
+
 targets:
   LocSP:
     type: application
@@ -19,6 +23,8 @@ targets:
     dependencies:
       - framework: LocSP/Vendor/Python.xcframework
         embed: true
+      - package: Minimuxer
+        product: Minimuxer
     info:
       path: LocSP/Info.plist
       properties:

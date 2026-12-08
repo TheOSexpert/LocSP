@@ -1,4 +1,4 @@
-name: Build LocSP IPA (Python + pymobiledevice3)
+name: Build LocSP IPA (Minimuxer + Python)
 
 on:
   push:
@@ -21,14 +21,27 @@ jobs:
         run: |
           brew install xcodegen
 
+      - name: Prepare Minimuxer dependency
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/Dependencies"
+          if [ ! -d "$GITHUB_WORKSPACE/Dependencies/Minimuxer" ]; then
+            if [ -f "$GITHUB_WORKSPACE/minimuxer-f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb.zip" ]; then
+              unzip -q "$GITHUB_WORKSPACE/minimuxer-f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb.zip" -d /tmp/mm_extract
+              mv /tmp/mm_extract/minimuxer-* "$GITHUB_WORKSPACE/Dependencies/Minimuxer"
+            else
+              echo "ERRORE: Dependencies/Minimuxer e archivio minimuxer zip non trovati!"
+              exit 1
+            fi
+          fi
+
       - name: Setup BeeWare Python.xcframework & pymobiledevice3 (Python 3.13)
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/LocSP/Vendor"
           mkdir -p "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages"
 
-          # Nota: verifica l'ultima tag 3.13 su https://github.com/beeware/Python-Apple-support/releases
-          curl -fL "https://github.com/beeware/Python-Apple-support/releases/download/3.13-b1/Python-3.13-iOS-support.b1.tar.gz" -o /tmp/python-ios.tar.gz
+          curl -fL "https://github.com/beeware/Python-Apple-support/releases/download/3.13-b1/Python.3.13-iOS-support.b1.tar.gz" -o /tmp/python-ios.tar.gz
           mkdir -p /tmp/py_support
           tar -xzf /tmp/python-ios.tar.gz -C /tmp/py_support
 
@@ -49,7 +62,6 @@ jobs:
             fi
           fi
 
-          # Copia stdlib python3.13 + lib-dynload
           ENC_INIT=$(find /tmp/py_support -path "*/python3.13/encodings/__init__.py" | head -n 1)
           if [ -z "$ENC_INIT" ]; then
             echo "ERRORE: encodings/__init__.py per python3.13 non trovato!"
@@ -67,16 +79,13 @@ jobs:
           PY_HOST="$(command -v python3.13 || command -v python3)"
           "$PY_HOST" -m pip install --upgrade pip
 
-          # 1. Installa pymobiledevice3 con tutte le sue dipendenze
           "$PY_HOST" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --prefer-binary \
             pymobiledevice3
 
-          # 2. Rimuove eventuali binari .so/.dylib compilati per macOS (darwin/x86_64)
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -type f \( -name "*.so" -o -name "*.dylib" \) -delete
 
-          # 3. Installa i wheel binari nativi per iOS arm64 (cp313) dal repository BeeWare
           "$PY_HOST" -m pip install \
             --target "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" \
             --upgrade \
@@ -88,7 +97,6 @@ jobs:
             --abi cp313 \
             cryptography cffi pycparser || true
 
-          # 4. Verifica binari arm64 e individua i moduli location/dvt in pymobiledevice3
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" -name "*.so" -exec file {} +
           find "$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages/pymobiledevice3" -iname "*location*" -o -iname "*dvt*"
           PYTHONPATH="$GITHUB_WORKSPACE/LocSP/PythonBundle/site-packages" "$PY_HOST" -c "
@@ -103,6 +111,13 @@ jobs:
 
       - name: Generate Xcode Project
         run: xcodegen generate
+
+      - name: Resolve Swift Packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LocSP.xcodeproj \
+            -scheme LocSP \
+            -derivedDataPath build/DerivedData
 
       - name: Build App (Unsigned)
         run: |
