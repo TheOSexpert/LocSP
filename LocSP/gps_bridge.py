@@ -16,6 +16,114 @@ import sysconfig
 import traceback
 import types
 
+_BRIDGE_VER = "v21"
+_REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
+_LOG_FILE_PATH = None
+
+
+class TLSHandshakeAlertError(RuntimeError):
+    pass
+
+
+def _patch_asyncio_ssl_hostname():
+    orig_open_connection = asyncio.open_connection
+
+    async def _safe_open_connection(*args, **kwargs):
+        if not kwargs.get("ssl") and kwargs.get("server_hostname") == "":
+            kwargs["server_hostname"] = None
+        return await orig_open_connection(*args, **kwargs)
+
+    asyncio.open_connection = _safe_open_connection
+
+    orig_create_connection = asyncio.BaseEventLoop.create_connection
+
+    async def _safe_create_connection(self, protocol_factory, host=None, port=None, *args, **kwargs):
+        if not kwargs.get("ssl") and kwargs.get("server_hostname") == "":
+            kwargs["server_hostname"] = None
+        return await orig_create_connection(
+            self, protocol_factory, host=host, port=port, *args, **kwargs
+        )
+
+    asyncio.BaseEventLoop.create_connection = _safe_create_connection
+
+
+_patch_asyncio_ssl_hostname()
+
+
+def _init_log(pairing_path: str):
+    global _LOG_FILE_PATH
+    try:
+        base_dir = os.path.dirname(os.path.abspath(pairing_path))
+        _LOG_FILE_PATH = os.path.join(base_dir, "locsp_debug.log")
+        with open(_LOG_FILE_PATH, "w", encoding="utf-8") as f:
+            f.write("")
+    except Exception:
+        _LOG_FILE_PATH = os.path.join(os.path.expanduser("~"), "Documents", "locsp_debug.log")
+
+
+def _log(msg: str):
+    ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    line = f"[{ts}] [{_BRIDGE_VER}] {msg}\n"
+    if _LOG_FILE_PATH:
+        try:
+            with open(_LOG_FILE_PATH, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+
+# 0. Evita PackageNotFoundError quando mancano cartelle .dist-info nel bundle iOS
+_orig_metadata_version = importlib.metadata.version
+
+
+def _safe_metadata_version(distribution_name: str) -> str:
+    try:
+        return _orig_metadata_version(distribution_name)
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+importlib.metadata.version = _safe_metadata_version
+
+
+# 0b. Polyfill cryptography < 42: aggiunge public_bytes_raw / private_bytes_raw a X25519 e Ed25519
+def _patch_cryptography_raw_bytes():
+    try:
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+            PrivateFormat,
+            NoEncryption,
+        )
+        from cryptography.hazmat.primitives.asymmetric import x25519, ed25519
+
+        for mod, priv_name in ((x25519, "X25519PrivateKey"), (ed25519, "Ed25519PrivateKey")):
+            priv_cls = getattr(mod, priv_name, None)
+            if priv_cls is None:
+                continue
+            priv_inst = priv_cls.generate()
+            pub_inst = priv_inst.public_key()
+            real_priv_cls = type(priv_inst)
+            real_pub_cls = type(pub_inst)
+
+            if not hasattr(real_pub_cls, "public_bytes_raw"):
+                setattr(
+                    real_pub_cls,
+                    "public_bytes_raw",
+                    lambda self: self.public_bytes(Encoding.Raw, PublicFormat.Raw),
+                )
+            if not hasattr(real_priv_cls, "private_bytes_raw"):
+                setattr(
+                    real_priv_cls,
+                    "private_bytes_raw",
+                    lambda self: self.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()),
+                )
+    except Exception:
+        pass
+
+
+_patch_cryptography_raw_bytes()
+
 # 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
 _orig_platform = sys.platform
 _multiarch = getattr(sys.implementation, "_multiarch", "arm64-iphoneos")
@@ -91,6 +199,27 @@ class _DummyTunTapDevice:
     def __init__(self, *a, **kw):
         self.name = "utun0"
         self.mtu = 1500
+        self.addr = None
+        self.netmask = None
+        self.dstaddr = None
+
+    def up(self):
+        _log("_DummyTunTapDevice.up() called (no-op on iOS sandbox)")
+        return 0
+
+    def down(self):
+        _log("_DummyTunTapDevice.down() called (no-op on iOS sandbox)")
+        return 0
+
+    def write(self, data):
+        return len(data) if data is not None else 0
+
+    def read(self, size=65536):
+        return b""
+
+    def fileno(self):
+        return -1
+
     def close(self):
         pass
 
@@ -178,7 +307,13 @@ _register_stub("psutil", {
 })
 _register_stub("psutil._psutil_osx")
 _register_stub("psutil._psutil_posix")
-_register_stub("sslpsk_pmd3", {"__version__": "1.2.2", "wrap_socket": lambda *a, **kw: a[0] if a else None})
+if sys.version_info < (3, 13):
+    _register_stub("sslpsk_pmd3", {"__version__": "1.2.2", "wrap_socket": lambda *a, **kw: a[0] if a else None})
+else:
+    _register_stub_if_missing("sslpsk_pmd3", {"__version__": "1.2.2"})
+_register_stub("pytun_pmd3", {"__version__": "1.0.0", "TunTapDevice": _DummyTunTapDevice, "IFF_TUN": 1, "IFF_TAP": 2, "IFF_NO_PI": 4096})
+_register_stub("apple_compress", {"__version__": "1.0.0", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
+_register_stub("lzss", {"__version__": "0.3.9", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
 _register_stub("pylzss", {"__version__": "0.3.9", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
 _register_stub("lzfse", {"__version__": "0.4.2", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
 _register_stub("pylzfse", {"__version__": "0.4.2", "decompress": lambda data, *a, **kw: data, "compress": lambda data, *a, **kw: data})
@@ -212,16 +347,11 @@ _register_stub("usb.util", {"find_descriptor": lambda *a, **kw: None})
 
 
 class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    _BLOCKED_PREFIXES = (
-        "PIL.",
-        "Crypto.",
-        "qh3.",
-        "pylzss.",
-        "psutil.",
-        "pydantic_core.",
-        "chardet.",
-        "sslpsk_pmd3.",
-    )
+    _BLOCKED_ROOTS = (
+        "PIL", "Crypto", "Cryptodome", "qh3", "apple_compress",
+        "lzss", "pylzss", "lzfse", "pylzfse", "pytun_pmd3",
+        "psutil", "pydantic_core", "chardet", "usb",
+    ) + (("sslpsk_pmd3",) if sys.version_info < (3, 13) else ())
 
     def find_spec(self, fullname, path, target=None):
         if fullname.endswith(".__version__"):
@@ -238,8 +368,63 @@ class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loade
         pass
 
 
-if not any(isinstance(f, _IOSOptionalCExtFallback) for f in sys.meta_path):
-    sys.meta_path.append(_IOSOptionalCExtFallback())
+sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _IOSOptionalCExtFallback)]
+sys.meta_path.insert(0, _IOSOptionalCExtFallback())
+
+
+def _describe_tls_alert(raw: bytes) -> str:
+    if len(raw) >= 7 and raw[0] == 0x15:
+        ver_maj, ver_min = raw[1], raw[2]
+        length = int.from_bytes(raw[3:5], "big")
+        level = raw[5]
+        desc = raw[6]
+        return f"TLS Alert ver=({ver_maj},{ver_min}) len={length} level={level} desc={desc} (0x{desc:02x})"
+    return ""
+
+
+def _patch_tunnel_packet_debug():
+    try:
+        from pymobiledevice3.remote import tunnel_service as ts_mod
+        from bytestruct.exceptions import TruncatedDataError
+    except Exception:
+        return
+
+    cd_packet_cls = getattr(ts_mod, "CDTunnelPacket", None)
+    if cd_packet_cls is not None and hasattr(cd_packet_cls, "parse"):
+        orig_parse = cd_packet_cls.parse
+
+        @classmethod
+        def _debug_parse(cls, data, *args, **kwargs):
+            raw = bytes(data) if isinstance(data, (bytes, bytearray, memoryview)) else str(data).encode("utf-8", "replace")
+            alert_info = _describe_tls_alert(raw)
+            if alert_info:
+                _log(f"Received {alert_info} instead of CDTunnelPacket: hex={raw.hex()}")
+                raise TLSHandshakeAlertError(f"{alert_info} (Python {sys.version.split()[0]})")
+            try:
+                return orig_parse(data, *args, **kwargs)
+            except TruncatedDataError as exc:
+                _log(f"CDTunnelPacket.parse truncated ({len(raw)}B): hex={raw.hex()} repr={raw!r} | err={exc}")
+                raise
+
+        cd_packet_cls.parse = _debug_parse
+
+    base_tunnel_cls = getattr(ts_mod, "Tunnel", None)
+    if base_tunnel_cls is not None and hasattr(base_tunnel_cls, "start_tunnel"):
+        orig_start_tunnel = base_tunnel_cls.start_tunnel
+
+        async def _safe_start_tunnel(self, address, mtu, interface_name=None):
+            try:
+                return await orig_start_tunnel(self, address, mtu, interface_name=interface_name)
+            except Exception as exc:
+                _log(f"Tunnel.start_tunnel note ({type(exc).__name__}: {exc}) -> continuing with virtual address={address} mtu={mtu}")
+                self.address = address
+                self.mtu = mtu
+                self.interface_name = interface_name or getattr(self.tun, "name", "utun0")
+
+        base_tunnel_cls.start_tunnel = _safe_start_tunnel
+
+
+_patch_tunnel_packet_debug()
 
 
 _loop = None
@@ -366,7 +551,16 @@ def _inject_remote_pairing_record(rp, remote_record: dict):
             rp.__dict__[attr_name] = remote_record
 
 
-def _open_rsd_from_tunnel(tunnel_cm):
+async def _connect_rsd_with_timeout(RSD, host: str, port: int, timeout: float = 5.0):
+    rsd = RSD((host, int(port)))
+    if hasattr(rsd, "__aenter__"):
+        await asyncio.wait_for(rsd.__aenter__(), timeout=timeout)
+    elif hasattr(rsd, "connect"):
+        await asyncio.wait_for(rsd.connect(), timeout=timeout)
+    return rsd
+
+
+def _open_rsd_from_tunnel(tunnel_cm, fallback_host: str = "10.7.0.2"):
     global _active_tunnel_cm, _active_tunnel, _active_rsd
     RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
 
@@ -390,15 +584,23 @@ def _open_rsd_from_tunnel(tunnel_cm):
     if not rsd_addr or not rsd_port:
         raise RuntimeError(f"Indirizzo RSD non valido: {rsd_addr}:{rsd_port}")
 
-    _log(f"Connecting RSD at {rsd_addr}:{rsd_port}")
-    rsd = RSD((rsd_addr, int(rsd_port)))
-    if hasattr(rsd, "__aenter__"):
-        _run(rsd.__aenter__())
-    elif hasattr(rsd, "connect"):
-        _run(rsd.connect())
-    _active_rsd = rsd
-    _log("RSD connected OK")
-    return rsd
+    targets = [(str(rsd_addr), int(rsd_port))]
+    if fallback_host and str(rsd_addr) != str(fallback_host):
+        targets.append((str(fallback_host), int(rsd_port)))
+
+    last_err = None
+    for addr, port in targets:
+        _log(f"Connecting RSD at {addr}:{port} (timeout=5.0s)")
+        try:
+            rsd = _run(_connect_rsd_with_timeout(RSD, addr, port, timeout=5.0))
+            _active_rsd = rsd
+            _log(f"RSD connected OK at {addr}:{port}")
+            return rsd
+        except Exception as exc:
+            last_err = exc
+            _log(f"RSD connect failed at {addr}:{port} -> {type(exc).__name__}: {exc}")
+
+    raise last_err if last_err is not None else RuntimeError("Impossibile connettersi a RSD")
 
 
 def _short_tb(exc: Exception) -> str:
@@ -431,7 +633,7 @@ def _try_remote_pairing(ip: str, remote_record: dict):
     try:
         _run(rp.connect(autopair=False))
         _log("rp.connect() OK -> starting TCP tunnel")
-        return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
+        return _open_rsd_from_tunnel(rp.start_tcp_tunnel(), fallback_host=ip)
     except Exception as e:
         _log(f"ERROR RemotePairing {ip}:49152 -> {type(e).__name__}: {e}")
         _log("TRACEBACK:\n" + traceback.format_exc())
