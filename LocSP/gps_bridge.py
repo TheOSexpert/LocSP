@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import glob
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -9,13 +10,12 @@ import os
 import platform
 import plistlib
 import re
-import socket
 import sys
 import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v11"
+_BRIDGE_VER = "v12"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -319,7 +319,7 @@ sys.meta_path.insert(0, _IOSOptionalCExtFallback())
 
 
 _loop = None
-_active_lockdown = None
+_active_rp = None
 _active_tunnel_cm = None
 _active_tunnel = None
 _active_rsd = None
@@ -339,8 +339,8 @@ def _run(val):
 
 
 def _close_all():
-    global _active_lockdown, _active_tunnel_cm, _active_tunnel, _active_rsd, _active_dvt_cm, _active_dvt, _active_loc_sim
-    for obj in (_active_loc_sim, _active_dvt_cm, _active_dvt, _active_rsd, _active_tunnel_cm, _active_tunnel, _active_lockdown):
+    global _active_rp, _active_tunnel_cm, _active_tunnel, _active_rsd, _active_dvt_cm, _active_dvt, _active_loc_sim
+    for obj in (_active_loc_sim, _active_dvt_cm, _active_dvt, _active_rsd, _active_tunnel_cm, _active_tunnel, _active_rp):
         if obj is not None:
             try:
                 if hasattr(obj, "__aexit__"):
@@ -355,7 +355,7 @@ def _close_all():
     _active_rsd = None
     _active_tunnel = None
     _active_tunnel_cm = None
-    _active_lockdown = None
+    _active_rp = None
 
 
 def _locate_and_import_class(class_names: tuple, allow_abstract: bool = False):
@@ -395,6 +395,28 @@ def _locate_and_import_class(class_names: tuple, allow_abstract: bool = False):
     if last_import_err:
         raise RuntimeError(f"Errore import {class_names}: {last_import_err}")
     raise RuntimeError(f"Classe concreta non trovata per {class_names}")
+
+
+def _load_remote_pairing_record(pairing_path: str) -> dict:
+    base_dir = os.path.dirname(os.path.abspath(pairing_path))
+    candidates = [
+        os.path.join(base_dir, "remote_pairing.plist"),
+        *sorted(glob.glob(os.path.join(base_dir, "remote_*.plist"))),
+    ]
+
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                rec = plistlib.load(f)
+            _log(f"Loaded Remote Pairing record from {os.path.basename(path)}, keys={list(rec.keys())}")
+            if "private_key" not in rec:
+                raise RuntimeError(f"{os.path.basename(path)} non contiene 'private_key' (chiavi: {list(rec.keys())})")
+            return rec
+
+    raise RuntimeError(
+        f"File 'remote_pairing.plist' non trovato in {base_dir}. "
+        "Copialo nella cartella LocSP accanto a pairingFile.plist."
+    )
 
 
 def _open_rsd_from_tunnel(tunnel_cm):
@@ -441,65 +463,32 @@ def _short_tb(exc: Exception) -> str:
     return f" @{fname}:{last.lineno}({last.name})"
 
 
-def _try_lockdown_rsd(ip: str, pair_record: dict):
-    """Percorso Lockdown (62078) -> CoreDeviceProxy -> RSD usando pairingFile.plist."""
-    global _active_lockdown
-    _log(f"Trying Lockdown on {ip}:62078")
-    try:
-        from pymobiledevice3.lockdown import create_using_tcp
-
-        lockdown = _run(create_using_tcp(
-            hostname=ip,
-            pair_record=pair_record,
-            autopair=False,
-        ))
-        _active_lockdown = lockdown
-        _log("Lockdown connected OK!")
-
-        CoreDeviceProxy = _locate_and_import_class(("CoreDeviceProxy",))
-        if hasattr(CoreDeviceProxy, "create"):
-            proxy = _run(CoreDeviceProxy.create(lockdown))
-        else:
-            proxy = CoreDeviceProxy(lockdown)
-            if hasattr(proxy, "connect"):
-                _run(proxy.connect())
-        _log("CoreDeviceProxy ready -> starting TCP tunnel")
-
-        if hasattr(proxy, "start_tcp_tunnel"):
-            return _open_rsd_from_tunnel(proxy.start_tcp_tunnel())
-        if hasattr(proxy, "create_tcp_tunnel"):
-            return _open_rsd_from_tunnel(proxy.create_tcp_tunnel())
-        raise RuntimeError("CoreDeviceProxy non supporta start_tcp_tunnel")
-    except Exception as e:
-        _log(f"ERROR Lockdown {ip}:62078 -> {type(e).__name__}: {e}")
-        _log("TRACEBACK Lockdown:\n" + traceback.format_exc())
-        raise RuntimeError(f"{ip}:62078 {type(e).__name__}: {e}{_short_tb(e)}")
-
-
-def _try_remote_pairing(ip: str):
-    """Percorso RemotePairing su 10.7.0.2:49152 + dump di _validate_pairing."""
+def _try_remote_pairing(ip: str, remote_record: dict):
+    """Connessione RemotePairing su 10.7.0.2:49152 con record Ed25519 iniettato."""
+    global _active_rp
     RemotePairing = _locate_and_import_class((
         "RemotePairingTunnelService",
         "RemotePairingTcpTunnelService",
     ))
 
     _log(f"Trying {RemotePairing.__name__} on {ip}:49152 with remote_identifier={_REMOTE_ID}")
-    rp = None
+    rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=49152, connect_timeout=4.0)
+    _active_rp = rp
+
+    # Inietta il record di Remote Pairing generato dal PC
+    rp.pair_record = remote_record
+    host_id = remote_record.get("host_identifier")
+    if host_id:
+        rp.identifier = host_id
+    _log(f"Injected pair_record (identifier={getattr(rp, 'identifier', None)})")
+
     try:
-        rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=49152, connect_timeout=4.0)
-        _run(rp.connect())
+        _run(rp.connect(autopair=False))
         _log("rp.connect() OK -> starting TCP tunnel")
         return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
     except Exception as e:
         _log(f"ERROR RemotePairing {ip}:49152 -> {type(e).__name__}: {e}")
-        if rp is not None:
-            for mname in ("_validate_pairing", "_get_remote_pairing_record_filename", "pair"):
-                if hasattr(rp, mname):
-                    try:
-                        _log(f"SOURCE {mname}:\n" + inspect.getsource(getattr(rp, mname)))
-                    except Exception:
-                        pass
-            _log(f"RP attrs: { {k: repr(v)[:120] for k, v in vars(rp).items()} }")
+        _log("TRACEBACK:\n" + traceback.format_exc())
         raise RuntimeError(f"{ip}:49152 {type(e).__name__}: {e}{_short_tb(e)}")
 
 
@@ -531,37 +520,19 @@ def _ensure_connected(pairing_path: str):
     if _active_loc_sim is not None:
         return
 
-    with open(pairing_path, "rb") as f:
-        pair_record = plistlib.load(f)
-
+    remote_record = _load_remote_pairing_record(pairing_path)
     DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
     LocationSimulation = _locate_and_import_class(("LocationSimulation",))
 
-    errors = []
-
-    # 1. Prova Lockdown 10.7.0.2:62078 (usa direttamente il tuo pairingFile.plist)
     try:
-        rsd = _try_lockdown_rsd("10.7.0.2", pair_record)
+        rsd = _try_remote_pairing("10.7.0.2", remote_record)
         dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
         _active_dvt = dvt
         _active_loc_sim = loc_sim
         return
     except Exception as e:
-        errors.append(str(e))
         _close_all()
-
-    # 2. Prova RemotePairing 10.7.0.2:49152
-    try:
-        rsd = _try_remote_pairing("10.7.0.2")
-        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
-        _active_dvt = dvt
-        _active_loc_sim = loc_sim
-        return
-    except Exception as e:
-        errors.append(str(e))
-        _close_all()
-
-    raise RuntimeError(" | ".join(errors))
+        raise RuntimeError(str(e))
 
 
 def set_location(pairing_path: str, lat: float, lon: float) -> str:
