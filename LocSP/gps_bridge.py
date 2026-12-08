@@ -10,7 +10,6 @@ import socket
 import struct
 import sys
 import sysconfig
-import traceback
 import types
 
 # 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
@@ -188,7 +187,9 @@ def _close_all():
     for obj in (_active_loc_sim, _active_dvt, _active_rsd, _active_tunnel, _active_lockdown):
         if obj is not None:
             try:
-                if hasattr(obj, "close"):
+                if hasattr(obj, "__aexit__"):
+                    _run(obj.__aexit__(None, None, None))
+                elif hasattr(obj, "close"):
                     _run(obj.close())
             except Exception:
                 pass
@@ -232,7 +233,6 @@ def _probe_query_type(ip: str, port: int = 62078) -> tuple:
 
 
 def _locate_and_import_class(class_names: tuple):
-    """Cerca il file .py che definisce la classe in pymobiledevice3 e la importa senza nascondere errori."""
     import pymobiledevice3
     pkg_root = os.path.dirname(pymobiledevice3.__file__)
 
@@ -267,7 +267,6 @@ def _locate_and_import_class(class_names: tuple):
     if not found_mod_name:
         raise RuntimeError(f"Definizione non trovata nei sorgenti per {class_names}")
 
-    # Importa esplicitamente: se fallisce, l'errore reale viene propagato in chiaro
     mod = importlib.import_module(found_mod_name)
     return getattr(mod, found_cls_name)
 
@@ -298,12 +297,25 @@ def _start_rsd_over_core_device_proxy(lockdown):
         raise RuntimeError(f"Indirizzo RSD non valido: {rsd_addr}:{rsd_port}")
 
     rsd = RSD((rsd_addr, rsd_port))
-    if hasattr(rsd, "connect"):
-        _run(rsd.connect())
-    elif hasattr(rsd, "__aenter__"):
+    if hasattr(rsd, "__aenter__"):
         _run(rsd.__aenter__())
+    elif hasattr(rsd, "connect"):
+        _run(rsd.connect())
     _active_rsd = rsd
     return rsd
+
+
+def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
+    dvt = DvtCls(service_provider)
+    if hasattr(dvt, "__aenter__"):
+        dvt = _run(dvt.__aenter__())
+    elif hasattr(dvt, "perform_handshake"):
+        _run(dvt.perform_handshake())
+
+    loc_sim = LocationSimulation(dvt)
+    if hasattr(loc_sim, "__aenter__"):
+        loc_sim = _run(loc_sim.__aenter__())
+    return dvt, loc_sim
 
 
 def _ensure_connected(pairing_path: str):
@@ -314,7 +326,7 @@ def _ensure_connected(pairing_path: str):
 
     from pymobiledevice3.lockdown import create_using_tcp
 
-    DvtCls = _locate_and_import_class(("DvtSecureSocketProxyService", "RemoteServer"))
+    DvtCls = _locate_and_import_class(("DvtProvider", "DvtSecureSocketProxyService", "RemoteServer"))
     LocationSimulation = _locate_and_import_class(("LocationSimulation",))
 
     with open(pairing_path, "rb") as f:
@@ -353,15 +365,10 @@ def _ensure_connected(pairing_path: str):
 
     errors = []
 
-    # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DVT -> LocationSimulation
+    # Percorso 1 (iOS 17+ / 27.1): CoreDeviceProxy -> RSD -> DvtProvider -> LocationSimulation
     try:
         rsd = _start_rsd_over_core_device_proxy(lockdown)
-        dvt = DvtCls(lockdown=rsd)
-        if hasattr(dvt, "__aenter__"):
-            _run(dvt.__aenter__())
-        elif hasattr(dvt, "perform_handshake"):
-            _run(dvt.perform_handshake())
-        loc_sim = LocationSimulation(dvt)
+        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
         _active_dvt = dvt
         _active_loc_sim = loc_sim
         return
@@ -370,12 +377,7 @@ def _ensure_connected(pairing_path: str):
 
     # Percorso 2 (Fallback diretto su lockdown)
     try:
-        dvt = DvtCls(lockdown=lockdown)
-        if hasattr(dvt, "__aenter__"):
-            _run(dvt.__aenter__())
-        elif hasattr(dvt, "perform_handshake"):
-            _run(dvt.perform_handshake())
-        loc_sim = LocationSimulation(dvt)
+        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, lockdown)
         _active_dvt = dvt
         _active_loc_sim = loc_sim
         return
