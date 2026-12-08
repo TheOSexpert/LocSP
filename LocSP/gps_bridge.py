@@ -15,9 +15,34 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v13"
+_BRIDGE_VER = "v14"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
+
+
+def _patch_asyncio_ssl_hostname():
+    orig_open_connection = asyncio.open_connection
+
+    async def _safe_open_connection(*args, **kwargs):
+        if not kwargs.get("ssl") and kwargs.get("server_hostname") == "":
+            kwargs["server_hostname"] = None
+        return await orig_open_connection(*args, **kwargs)
+
+    asyncio.open_connection = _safe_open_connection
+
+    orig_create_connection = asyncio.BaseEventLoop.create_connection
+
+    async def _safe_create_connection(self, protocol_factory, host=None, port=None, *args, **kwargs):
+        if not kwargs.get("ssl") and kwargs.get("server_hostname") == "":
+            kwargs["server_hostname"] = None
+        return await orig_create_connection(
+            self, protocol_factory, host=host, port=port, *args, **kwargs
+        )
+
+    asyncio.BaseEventLoop.create_connection = _safe_create_connection
+
+
+_patch_asyncio_ssl_hostname()
 
 
 def _init_log(pairing_path: str):
@@ -424,7 +449,6 @@ def _inject_remote_pairing_record(rp, remote_record: dict):
     prop = getattr(type(rp), "pair_record", None)
     if isinstance(prop, property):
         _log(f"pair_record property source:\n{inspect.getsource(prop.fget)}")
-        # Sostituisce temporaneamente la property sull'istanza/classe o imposta l'attributo interno
         rp.__dict__["pair_record"] = remote_record
         rp.__dict__["_pair_record"] = remote_record
         try:
@@ -537,6 +561,54 @@ def _open_dvt_and_sim(DvtCls, LocationSimulation, service_provider):
     return dvt, loc_sim
 
 
+def _read_lines(path: str) -> list:
+    """Righe non vuote e non commentate (#) di un file di testo; [] se non esiste."""
+    if not os.path.isfile(path):
+        return []
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        return [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _generate_host_id(hostname: str = None) -> str:
+    """Stessa formula di pymobiledevice3.pair_records.generate_host_id."""
+    import uuid
+    hostname = platform.node() if hostname is None else hostname
+    return str(uuid.uuid3(uuid.NAMESPACE_DNS, hostname)).upper()
+
+
+def _candidate_host_identifiers(pairing_path: str, remote_record: dict) -> list:
+    """
+    Lista di (etichetta, host_identifier) da provare nel pair-verify.
+
+    Il telefono ha registrato l'host con un identificatore preciso. pymobiledevice3 lo
+    ricava dall'hostname di chi ha creato il pairing: uuid3(DNS, hostname).upper().
+    Su iPhone platform.node() e' diverso da quello del computer, quindi senza
+    'host_identifier' nel record il telefono rifiuta la verifica (ConnectionTerminatedError
+    da _validate_pairing). Ordine di preferenza:
+      1. 'host_identifier' dentro remote_pairing.plist (soluzione consigliata)
+      2. host_identifier.txt  (un identificatore per riga) accanto a pairingFile.plist
+      3. host_hostnames.txt   (un hostname del computer per riga) -> convertito in identificatore
+      4. identificatore di default di questo dispositivo (comportamento precedente)
+    """
+    base_dir = os.path.dirname(os.path.abspath(pairing_path))
+    found = []
+
+    def add(label, ident):
+        ident = (ident or "").strip().upper()
+        if ident and ident not in [i for _, i in found]:
+            found.append((label, ident))
+
+    add("record.host_identifier", remote_record.get("host_identifier"))
+    for ident in _read_lines(os.path.join(base_dir, "host_identifier.txt")):
+        add("host_identifier.txt", ident)
+
+    for name in _read_lines(os.path.join(base_dir, "host_hostnames.txt")):
+        add(f"hostname '{name}'", _generate_host_id(name))
+    add(f"default platform.node()='{platform.node()}'", _generate_host_id())
+
+    return found
+
+
 def _ensure_connected(pairing_path: str):
     global _active_dvt, _active_loc_sim
 
@@ -547,15 +619,38 @@ def _ensure_connected(pairing_path: str):
     DvtCls = _locate_and_import_class(("DvtProvider", "DtxServiceProvider", "DvtSecureSocketProxyService", "RemoteServer"))
     LocationSimulation = _locate_and_import_class(("LocationSimulation",))
 
-    try:
-        rsd = _try_remote_pairing("10.7.0.2", remote_record)
-        dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
-        _active_dvt = dvt
-        _active_loc_sim = loc_sim
-        return
-    except Exception as e:
-        _close_all()
-        raise RuntimeError(str(e))
+    candidates = _candidate_host_identifiers(pairing_path, remote_record)
+    _log("Host identifier candidates: " + ", ".join(f"{label}={ident}" for label, ident in candidates))
+    if not candidates:
+        raise RuntimeError("Nessun host_identifier disponibile per il pair-verify")
+
+    errors = []
+    for label, ident in candidates:
+        record = dict(remote_record)
+        record["host_identifier"] = ident
+        _log(f"--- Pair-verify con host_identifier [{label}] {ident}")
+        try:
+            rsd = _try_remote_pairing("10.7.0.2", record)
+            dvt, loc_sim = _open_dvt_and_sim(DvtCls, LocationSimulation, rsd)
+            _active_dvt = dvt
+            _active_loc_sim = loc_sim
+            _log(f"Connesso con host_identifier [{label}] {ident}")
+            return
+        except Exception as e:
+            _close_all()
+            msg = str(e)
+            errors.append(f"[{label}] {msg}")
+            _log(f"Tentativo [{label}] fallito: {msg}")
+            # Solo un rifiuto del pair-verify ha senso ritentare con un altro identificatore;
+            # altri errori (rete, DVT, ...) non dipendono dall'identificatore.
+            if "ConnectionTerminatedError" not in msg:
+                raise RuntimeError(msg)
+
+    raise RuntimeError(
+        "Il telefono rifiuta il pair-verify per tutti gli host_identifier provati. "
+        "Aggiungi 'host_identifier' a remote_pairing.plist con add_host_identifier.py "
+        "eseguito sul computer che ha creato il pairing. Tentativi: " + " | ".join(errors)
+    )
 
 
 def set_location(pairing_path: str, lat: float, lon: float) -> str:
