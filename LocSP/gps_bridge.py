@@ -13,7 +13,7 @@ import sys
 import sysconfig
 import types
 
-_BRIDGE_VER = "v6"
+_BRIDGE_VER = "v7"
 
 # 0. Evita PackageNotFoundError quando mancano cartelle .dist-info nel bundle iOS
 _orig_metadata_version = importlib.metadata.version
@@ -27,6 +27,45 @@ def _safe_metadata_version(distribution_name: str) -> str:
 
 
 importlib.metadata.version = _safe_metadata_version
+
+
+# 0b. Polyfill cryptography < 42: aggiunge public_bytes_raw / private_bytes_raw a X25519 e Ed25519
+def _patch_cryptography_raw_bytes():
+    try:
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+            PrivateFormat,
+            NoEncryption,
+        )
+        from cryptography.hazmat.primitives.asymmetric import x25519, ed25519
+
+        for mod, priv_name in ((x25519, "X25519PrivateKey"), (ed25519, "Ed25519PrivateKey")):
+            priv_cls = getattr(mod, priv_name, None)
+            if priv_cls is None:
+                continue
+            priv_inst = priv_cls.generate()
+            pub_inst = priv_inst.public_key()
+            real_priv_cls = type(priv_inst)
+            real_pub_cls = type(pub_inst)
+
+            if not hasattr(real_pub_cls, "public_bytes_raw"):
+                setattr(
+                    real_pub_cls,
+                    "public_bytes_raw",
+                    lambda self: self.public_bytes(Encoding.Raw, PublicFormat.Raw),
+                )
+            if not hasattr(real_priv_cls, "private_bytes_raw"):
+                setattr(
+                    real_priv_cls,
+                    "private_bytes_raw",
+                    lambda self: self.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()),
+                )
+    except Exception:
+        pass
+
+
+_patch_cryptography_raw_bytes()
 
 # 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
 _orig_platform = sys.platform
@@ -534,7 +573,7 @@ def _ensure_connected(pairing_path: str):
         raise RuntimeError(f"Pairing file incompleto: mancano {missing_keys}")
 
     errors = []
-    for ip in ("10.7.0.1", "10.7.0.2"):
+    for ip in ("10.7.0.2", "10.7.0.1"):
         # 1. Metodo SideStore (RemotePairing su porta 49152)
         try:
             rsd = _try_remote_pairing(ip, pair_record)
