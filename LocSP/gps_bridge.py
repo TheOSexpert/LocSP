@@ -42,6 +42,36 @@ class _DummyException(Exception):
     pass
 
 
+class _DummyMeta(type):
+    def __getattr__(cls, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _DummyClass
+
+
+class _DummyClass(metaclass=_DummyMeta):
+    def __init__(self, *a, **kw):
+        pass
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _DummyClass
+
+    def __call__(self, *a, **kw):
+        return self
+
+    def __iter__(self):
+        return iter(())
+
+
+class _DummyModule(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _DummyClass
+
+
 class _DummyTunTapDevice:
     def __init__(self, *a, **kw):
         self.name = "utun0"
@@ -51,7 +81,7 @@ class _DummyTunTapDevice:
 
 
 def _make_dummy_module(name: str, attrs: dict = None) -> types.ModuleType:
-    mod = types.ModuleType(name)
+    mod = _DummyModule(name)
     mod.__path__ = []
     mod.__file__ = f"<ios-stub:{name}>"
     mod.__version__ = "1.0.0"
@@ -164,22 +194,22 @@ _register_stub_if_missing("backports")
 _register_stub_if_missing("backports.zstd", {
     "__version__": "1.8.1",
     "ZstdError": _DummyException,
-    "ZstdCompressor": object,
-    "ZstdDecompressor": object,
+    "ZstdCompressor": _DummyClass,
+    "ZstdDecompressor": _DummyClass,
     "compress": lambda data, *a, **kw: data,
     "decompress": lambda data, *a, **kw: data,
 })
 _register_stub_if_missing("qh3", {"__version__": "1.9.4"})
 _register_stub_if_missing("qh3._hazmat", {"Error": _DummyException})
 _register_stub_if_missing("PIL", {"__version__": "10.4.0"})
-_register_stub_if_missing("PIL.Image", {"Image": object, "open": lambda *a, **kw: None})
+_register_stub_if_missing("PIL.Image", {"Image": _DummyClass, "open": lambda *a, **kw: None})
 _register_stub_if_missing("Crypto", {"__version__": "3.20.0"})
 _register_stub_if_missing("Crypto.Cipher")
 _register_stub_if_missing("Crypto.Hash")
 _register_stub_if_missing("Crypto.Util")
 _register_stub_if_missing("pydantic_core", {
     "__version__": "2.20.0",
-    "SchemaValidator": object,
+    "SchemaValidator": _DummyClass,
     "ValidationError": _DummyException,
 })
 _register_stub_if_missing("chardet", {
