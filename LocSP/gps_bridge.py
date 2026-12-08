@@ -16,7 +16,7 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v20"
+_BRIDGE_VER = "v21"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -408,7 +408,6 @@ def _patch_tunnel_packet_debug():
 
         cd_packet_cls.parse = _debug_parse
 
-    # Evita che lo start_tunnel base fallisca se il device virtuale su iOS non può alzare una utun reale
     base_tunnel_cls = getattr(ts_mod, "Tunnel", None)
     if base_tunnel_cls is not None and hasattr(base_tunnel_cls, "start_tunnel"):
         orig_start_tunnel = base_tunnel_cls.start_tunnel
@@ -552,7 +551,16 @@ def _inject_remote_pairing_record(rp, remote_record: dict):
             rp.__dict__[attr_name] = remote_record
 
 
-def _open_rsd_from_tunnel(tunnel_cm):
+async def _connect_rsd_with_timeout(RSD, host: str, port: int, timeout: float = 5.0):
+    rsd = RSD((host, int(port)))
+    if hasattr(rsd, "__aenter__"):
+        await asyncio.wait_for(rsd.__aenter__(), timeout=timeout)
+    elif hasattr(rsd, "connect"):
+        await asyncio.wait_for(rsd.connect(), timeout=timeout)
+    return rsd
+
+
+def _open_rsd_from_tunnel(tunnel_cm, fallback_host: str = "10.7.0.2"):
     global _active_tunnel_cm, _active_tunnel, _active_rsd
     RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
 
@@ -576,15 +584,23 @@ def _open_rsd_from_tunnel(tunnel_cm):
     if not rsd_addr or not rsd_port:
         raise RuntimeError(f"Indirizzo RSD non valido: {rsd_addr}:{rsd_port}")
 
-    _log(f"Connecting RSD at {rsd_addr}:{rsd_port}")
-    rsd = RSD((rsd_addr, int(rsd_port)))
-    if hasattr(rsd, "__aenter__"):
-        _run(rsd.__aenter__())
-    elif hasattr(rsd, "connect"):
-        _run(rsd.connect())
-    _active_rsd = rsd
-    _log("RSD connected OK")
-    return rsd
+    targets = [(str(rsd_addr), int(rsd_port))]
+    if fallback_host and str(rsd_addr) != str(fallback_host):
+        targets.append((str(fallback_host), int(rsd_port)))
+
+    last_err = None
+    for addr, port in targets:
+        _log(f"Connecting RSD at {addr}:{port} (timeout=5.0s)")
+        try:
+            rsd = _run(_connect_rsd_with_timeout(RSD, addr, port, timeout=5.0))
+            _active_rsd = rsd
+            _log(f"RSD connected OK at {addr}:{port}")
+            return rsd
+        except Exception as exc:
+            last_err = exc
+            _log(f"RSD connect failed at {addr}:{port} -> {type(exc).__name__}: {exc}")
+
+    raise last_err if last_err is not None else RuntimeError("Impossibile connettersi a RSD")
 
 
 def _short_tb(exc: Exception) -> str:
@@ -617,7 +633,7 @@ def _try_remote_pairing(ip: str, remote_record: dict):
     try:
         _run(rp.connect(autopair=False))
         _log("rp.connect() OK -> starting TCP tunnel")
-        return _open_rsd_from_tunnel(rp.start_tcp_tunnel())
+        return _open_rsd_from_tunnel(rp.start_tcp_tunnel(), fallback_host=ip)
     except Exception as e:
         _log(f"ERROR RemotePairing {ip}:49152 -> {type(e).__name__}: {e}")
         _log("TRACEBACK:\n" + traceback.format_exc())
