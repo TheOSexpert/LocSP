@@ -15,7 +15,7 @@ import sysconfig
 import traceback
 import types
 
-_BRIDGE_VER = "v12"
+_BRIDGE_VER = "v13"
 _REMOTE_ID = "16BAC974-F7D5-490F-8DCD-4D336664F3F6"
 _LOG_FILE_PATH = None
 
@@ -419,6 +419,30 @@ def _load_remote_pairing_record(pairing_path: str) -> dict:
     )
 
 
+def _inject_remote_pairing_record(rp, remote_record: dict):
+    """Inietta remote_record in rp senza sollevare AttributeError su property read-only."""
+    prop = getattr(type(rp), "pair_record", None)
+    if isinstance(prop, property):
+        _log(f"pair_record property source:\n{inspect.getsource(prop.fget)}")
+        # Sostituisce temporaneamente la property sull'istanza/classe o imposta l'attributo interno
+        rp.__dict__["pair_record"] = remote_record
+        rp.__dict__["_pair_record"] = remote_record
+        try:
+            setattr(type(rp), "pair_record", property(lambda self: self.__dict__.get("pair_record", remote_record)))
+            _log("Patched pair_record property with custom record")
+            return
+        except Exception as e:
+            _log(f"Class property patch note: {e}")
+
+    for attr_name in ("_pair_record", "pair_record", "pairing_record"):
+        try:
+            setattr(rp, attr_name, remote_record)
+            _log(f"Set {attr_name} directly")
+            return
+        except AttributeError:
+            rp.__dict__[attr_name] = remote_record
+
+
 def _open_rsd_from_tunnel(tunnel_cm):
     global _active_tunnel_cm, _active_tunnel, _active_rsd
     RSD = _locate_and_import_class(("RemoteServiceDiscoveryService",))
@@ -475,12 +499,7 @@ def _try_remote_pairing(ip: str, remote_record: dict):
     rp = RemotePairing(remote_identifier=_REMOTE_ID, hostname=ip, port=49152, connect_timeout=4.0)
     _active_rp = rp
 
-    # Inietta il record di Remote Pairing generato dal PC
-    rp.pair_record = remote_record
-    host_id = remote_record.get("host_identifier")
-    if host_id:
-        rp.identifier = host_id
-    _log(f"Injected pair_record (identifier={getattr(rp, 'identifier', None)})")
+    _inject_remote_pairing_record(rp, remote_record)
 
     try:
         _run(rp.connect(autopair=False))
@@ -489,6 +508,10 @@ def _try_remote_pairing(ip: str, remote_record: dict):
     except Exception as e:
         _log(f"ERROR RemotePairing {ip}:49152 -> {type(e).__name__}: {e}")
         _log("TRACEBACK:\n" + traceback.format_exc())
+        try:
+            _log("SOURCE _init_client_server_main_encryption_keys:\n" + inspect.getsource(rp._init_client_server_main_encryption_keys))
+        except Exception:
+            pass
         raise RuntimeError(f"{ip}:49152 {type(e).__name__}: {e}{_short_tb(e)}")
 
 
