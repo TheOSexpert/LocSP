@@ -12,6 +12,8 @@ import sys
 import sysconfig
 import types
 
+_BRIDGE_VER = "v3"
+
 # 1. Pre-inizializza sysconfig PRIMA di cambiare sys.platform in 'darwin'
 _orig_platform = sys.platform
 _multiarch = getattr(sys.implementation, "_multiarch", "arm64-iphoneos")
@@ -91,8 +93,16 @@ def _make_dummy_module(name: str, attrs: dict = None) -> types.ModuleType:
     return mod
 
 
+def _purge_module_tree(prefix: str):
+    for mod_name in list(sys.modules.keys()):
+        if mod_name == prefix or mod_name.startswith(prefix + "."):
+            sys.modules.pop(mod_name, None)
+
+
 def _register_stub(name: str, attrs: dict = None):
-    """Forza sempre lo stub, anche se sul disco esiste un pacchetto Python rotto senza .so."""
+    """Pulisce eventuali moduli già caricati e forza lo stub."""
+    if "." not in name:
+        _purge_module_tree(name)
     sys.modules[name] = _make_dummy_module(name, attrs)
 
 
@@ -206,6 +216,10 @@ _register_stub("Crypto", {"__version__": "3.20.0"})
 _register_stub("Crypto.Cipher")
 _register_stub("Crypto.Hash")
 _register_stub("Crypto.Util")
+_register_stub("Cryptodome", {"__version__": "3.20.0"})
+_register_stub("Cryptodome.Cipher")
+_register_stub("Cryptodome.Hash")
+_register_stub("Cryptodome.Util")
 _register_stub("pydantic_core", {
     "__version__": "2.20.0",
     "SchemaValidator": _DummyClass,
@@ -232,26 +246,28 @@ _register_stub("usb.util", {
 
 
 class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    _BLOCKED_PREFIXES = (
-        "PIL.",
-        "Crypto.",
-        "qh3.",
-        "lzss.",
-        "pylzss.",
-        "lzfse.",
-        "pylzfse.",
-        "pytun_pmd3.",
-        "psutil.",
-        "pydantic_core.",
-        "chardet.",
-        "sslpsk_pmd3.",
-        "usb.",
+    _BLOCKED_ROOTS = (
+        "PIL",
+        "Crypto",
+        "Cryptodome",
+        "qh3",
+        "lzss",
+        "pylzss",
+        "lzfse",
+        "pylzfse",
+        "pytun_pmd3",
+        "psutil",
+        "pydantic_core",
+        "chardet",
+        "sslpsk_pmd3",
+        "usb",
     )
 
     def find_spec(self, fullname, path, target=None):
         if fullname.endswith(".__version__"):
             return None
-        if fullname.startswith(self._BLOCKED_PREFIXES):
+        root = fullname.split(".", 1)[0]
+        if root in self._BLOCKED_ROOTS:
             return importlib.machinery.ModuleSpec(fullname, self)
         return None
 
@@ -262,7 +278,6 @@ class _IOSOptionalCExtFallback(importlib.abc.MetaPathFinder, importlib.abc.Loade
         pass
 
 
-# Inserito in posizione 0 per intercettare PRIMA dei file su disco senza .so
 sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _IOSOptionalCExtFallback)]
 sys.meta_path.insert(0, _IOSOptionalCExtFallback())
 
@@ -494,12 +509,12 @@ def set_location(pairing_path: str, lat: float, lon: float) -> str:
             elif hasattr(_active_loc_sim, "simulate_location"):
                 _run(_active_loc_sim.simulate_location(lat, lon))
             else:
-                return "ERR: Metodo set/simulate_location non trovato"
+                return f"ERR [{_BRIDGE_VER}]: Metodo set/simulate_location non trovato"
             return "OK"
-        return "ERR: Nessuna sessione GPS attiva"
+        return f"ERR [{_BRIDGE_VER}]: Nessuna sessione GPS attiva"
     except Exception as e:
         _close_all()
-        return f"ERR: {type(e).__name__}: {e}"
+        return f"ERR [{_BRIDGE_VER}]: {type(e).__name__}: {e}"
 
 
 def clear_location() -> str:
@@ -513,4 +528,4 @@ def clear_location() -> str:
         return "OK"
     except Exception as e:
         _close_all()
-        return f"ERR: {type(e).__name__}: {e}"
+        return f"ERR [{_BRIDGE_VER}]: {type(e).__name__}: {e}"
